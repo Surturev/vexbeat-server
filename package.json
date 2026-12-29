@@ -1,0 +1,61 @@
+{
+  "name": "vexbeat",
+  "productName": "VexBeat",
+  "version": "2.1.0",
+  "description": "VexBeat — тёмный музыкальный плеер в стиле Яндекс Музыки: поиск по легальным онлайн-каталогам, превью, плейлисты и локальная фонотека.",
+  "main": "main.js",
+  "author": "VexBeat",
+  "license": "MIT",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "build": "electron-builder --win portable --x64",
+    "pack": "electron-builder --dir --win --x64"
+  },
+  "dependencies": {
+    "@capacitor/android": "^7.6.11",
+    "@capacitor/browser": "^7.0.4",
+    "@capacitor/core": "^7.6.11",
+    "music-metadata": "^13.9.1",
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^7.6.11",
+    "@fontsource-variable/manrope": "^6.0.0",
+    "@fontsource-variable/unbounded": "^6.0.1",
+    "electron": "45.8.2",
+    "electron-builder": "26.18.0"
+  },
+  "build": {
+    "appId": "ru.vexbeat.desktop",
+    "productName": "VexBeat",
+    "artifactName": "VexBeat.${ext}",
+    "directories": {
+      "output": "release",
+      "buildResources": "assets"
+    },
+    "files": [
+      "main.js",
+      "cloud.js",
+      "mobile/**/*",
+      "preload.js",
+      "src/**/*",
+      "assets/**/*",
+      "node_modules/**/*",
+      "package.json"
+    ],
+    "asar": true,
+    "electronDist": "node_modules/electron/dist",
+    "win": {
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "assets/icon.ico"
+    }
+  }
+}

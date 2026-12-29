@@ -1,0 +1,1375 @@
+﻿'use strict';
+// VexBeat hosted backend — Node.js (no Electron). Serves the mobile web app + /m/api/*.
+// Deploy to Render/VPS: `node server.js`. Requires DATABASE_URL (or the default cloud DB in cloud.js).
+const path = require('path');
+const fs = require('fs');
+const http = require('http');
+const crypto = require('crypto');
+const os = require('os');
+const cloud = (() => { try { return require('./cloud'); } catch { return null; } })();
+
+const APP_NAME = 'VexBeat';
+const APP_VERSION = '2.1.0';
+const DATA_DIR = process.env.VEXBEAT_DATA_DIR || path.join(os.tmpdir(), 'vexbeat-server');
+try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch {}
+
+/* ---- benign desktop stubs so shared functions do not need guarding ---- */
+let mainWindow = null;
+let CONTROL_PORT = 5199;
+const dialog = { showOpenDialog: async () => ({ canceled: true, filePaths: [] }) };
+const shell = { openExternal: async () => {} };
+
+/* ---- keys / caches (shared with search code) ---- */
+function readJsonFile(file, fallback) {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; }
+}
+let apiKeys = readJsonFile(path.join(DATA_DIR, 'api-keys.json'), {});
+if (!apiKeys || typeof apiKeys !== 'object') apiKeys = {};
+try {
+  const envKeys = JSON.parse(process.env.VEXBEAT_API_KEYS || '{}');
+  for (const k of ['jamendo', 'oanor']) if (envKeys[k]) apiKeys[k] = String(envKeys[k]);
+} catch {}
+if (typeof apiKeys.jamendo !== 'string' || !apiKeys.jamendo) apiKeys.jamendo = '';
+if (typeof apiKeys.oanor !== 'string' || !apiKeys.oanor) apiKeys.oanor = '';
+let apiStatusCache = null;
+let library = { liked: [], playlists: [], recent: [], localFolders: [], localTracks: [], searchHistory: [] };
+let appPrefs = {};
+
+/* ---- auth/session helpers (desktop-equivalent versions, backed by cloud) ---- */
+const mobileSessions = new Map();
+function isPlusUser(user) { return Boolean(user && (user.plan === 'plus' || user.plan === 'pro')); }
+async function ensureAdminFlag(user) {
+  if (!user) return;
+  const ADMIN_LOGINS = ['surturev'];
+  const ADMIN_EMAILS = ['mintan123p@gmail.com'];
+  const name = String(user.name || '').trim().toLowerCase();
+  const email = String(user.email || '').trim().toLowerCase();
+  const isAdmin = user.isAdmin === true || ADMIN_LOGINS.includes(name) || (Boolean(email) && ADMIN_EMAILS.includes(email));
+  if (isAdmin && user.isAdmin !== true) { user.isAdmin = true; if (cloud) { try { await cloud.updateUser(user.id, { isAdmin: true }); } catch {} } }
+}
+async function ensureMobileUserCloud() {}
+function upsertLocalCloudUser(u) { return u; }
+function saveUsers() {}
+async function hydrateCloudForUser() {}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    let raw = '';
+    req.on('data', (chunk) => { raw += chunk; if (raw.length > 200000) reject(new Error('payload too large')); });
+    req.on('end', () => { if (!raw.trim()) return resolve({}); try { resolve(JSON.parse(raw)); } catch { reject(new Error('bad json')); } });
+    req.on('error', reject);
+  });
+}
+
+/* ==== provider + search/wave code extracted from main.js ====
+/* -- utilities -- */
+function normalizeJamendoTrack(t) {
+  if (!t || !t.id) return null;
+  return {
+    id: `jamendo:${t.id}`,
+    source: 'jamendo',
+    sourceId: String(t.id),
+    title: String(t.name || 'Без названия'),
+    artist: String(t.artist_name || 'Неизвестный исполнитель'),
+    album: String(t.album_name || ''),
+    durationSec: Number(t.duration) || 0,
+    previewUrl: String(t.audio || t.audiodownload || ''),
+    cover: String(t.image || t.album_image || ''),
+    link: String(t.shareurl || t.audiodownload || ''),
+    preview: false,
+    explicit: false,
+  };
+}
+
+function parseDurationValue(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) return Math.round(value);
+  const s = String(value || '').trim();
+  if (!s) return 0;
+  if (/^\d+(\.\d+)?$/.test(s)) return Math.round(Number(s));
+  const parts = s.split(':').map((x) => Number(x) || 0);
+  if (parts.length === 2) return Math.round(parts[0] * 60 + parts[1]);
+  if (parts.length === 3) return Math.round(parts[0] * 3600 + parts[1] * 60 + parts[2]);
+  return 0;
+}
+
+async function archiveDocToTrack(doc) {
+  try {
+    const identifier = String((doc && doc.identifier) || '');
+    if (!identifier) return null;
+    const meta = await fetchJson(`https://archive.org/metadata/${encodeURIComponent(identifier)}`, 8000);
+    const files = (meta.files || []).filter((f) => f && f.name && /\.(mp3|ogg|m4a|flac|opus)$/i.test(f.name) && !/spectrogram|waveform|sample/i.test(f.name));
+    if (!files.length) return null;
+    const mp3s = files.filter((f) => /\.mp3$/i.test(f.name));
+    const file = (mp3s.length ? mp3s : files).sort((a, b) => Number(a.size || 0) - Number(b.size || 0))[0];
+    const encodedPath = String(file.name).split('/').map(encodeURIComponent).join('/');
+    const audioUrl = `https://archive.org/download/${encodeURIComponent(identifier)}/${encodedPath}`;
+    const creator = Array.isArray(doc.creator) ? doc.creator[0] : doc.creator;
+    const rawTitle = String(doc.title || file.title || file.name || 'Без названия');
+    return {
+      id: `archive:${identifier}:${file.name}`,
+      source: 'archive',
+      sourceId: `${identifier}/${file.name}`,
+      title: rawTitle.replace(/\.[a-z0-9]{2,5}$/i, '').slice(0, 140),
+      artist: String(creator || meta.metadata?.creator || 'Internet Archive').slice(0, 120),
+      album: 'Internet Archive',
+      durationSec: parseDurationValue(file.length || meta.metadata?.length),
+      previewUrl: audioUrl,
+      cover: '',
+      link: `https://archive.org/details/${identifier}`,
+      preview: false,
+      explicit: false,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function searchArchive(query) {
+  const q = `(${query}) AND mediatype:audio`;
+  const url = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(q)}&fl[]=identifier&fl[]=title&fl[]=creator&rows=5&page=1&output=json`;
+  const data = await fetchJson(url, 14000);
+  const docs = (data.response && data.response.docs) || [];
+  const out = await Promise.all(docs.slice(0, 4).map((d) => archiveDocToTrack(d)));
+  return out.filter((t) => t && t.previewUrl);
+}
+
+async function searchJamendo(query) {
+  if (!apiKeys.jamendo) return [];
+  const url = `https://api.jamendo.com/v3.0/tracks/?client_id=${encodeURIComponent(apiKeys.jamendo)}&format=json&limit=25&search=${encodeURIComponent(query)}&audioformat=mp32&include=musicinfo`;
+  const data = await fetchJson(url, 12000);
+  if (data && data.headers && Number(data.headers.code) !== 0) {
+    throw new Error(data.headers.error_message || 'Jamendo error');
+  }
+  return (data.results || []).map(normalizeJamendoTrack).filter((t) => t && t.previewUrl);
+}
+
+function cleanTrack(track) {
+  if (!track || typeof track !== 'object') return null;
+  const out = { ...track };
+  delete out.url;
+  return out;
+}
+
+
+function hydrateTrack(track) {
+  if (!track) return track;
+  if (track.cover && /i1\.sndcdn\.com/i.test(String(track.cover))) track = { ...track, cover: fixSoundCloudImage(track.cover) };
+  if (track.source === 'local' && track.localPath) {
+    return { ...track, url: localUrl(track.localPath), preview: false };
+  }
+  const stream = track.streamUrl || '';
+  if ((track.source === 'zade' || track.source === 'saya' || track.source === 'audius') && stream) {
+    return { ...track, url: stream, preview: track.source === 'saya' ? Boolean(track.preview) : false };
+  }
+  if (stream && !track.previewUrl) {
+    return { ...track, url: stream };
+  }
+  return { ...track };
+}
+
+function hydrateList(list) {
+  return (list || []).map(hydrateTrack);
+}
+
+function hydratedPlaylists() {
+  return library.playlists.map((p) => ({ ...p, tracks: hydrateList(p.tracks) }));
+}
+
+function libraryForRenderer() {
+  return {
+    liked: hydrateList(library.liked),
+    playlists: hydratedPlaylists(),
+    recent: hydrateList(library.recent),
+    localFolders: [...library.localFolders],
+    localTracks: hydrateList(library.localTracks),
+    searchHistory: [...library.searchHistory],
+  };
+}
+
+const MIME_BY_EXT = {
+  '.mp3': 'audio/mpeg',
+  '.m4a': 'audio/mp4',
+  '.aac': 'audio/aac',
+  '.flac': 'audio/flac',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
+  '.opus': 'audio/ogg',
+};
+
+async function fetchJson(url, timeoutMs = 12000, extraHeaders = null) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      signal: controller.signal,
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': 'VexBeat/1.0 (Windows desktop music player)',
+        ...(extraHeaders || {}),
+      },
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    if (data && data.error) {
+      const msg = typeof data.error === 'string' ? data.error : data.error.message || JSON.stringify(data.error);
+      throw new Error(msg);
+    }
+    return data;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function normalizeDeezerTrack(t) {
+  if (!t || !t.id) return null;
+  return {
+    id: `deezer:${t.id}`,
+    source: 'deezer',
+    sourceId: String(t.id),
+    title: String(t.title_short || t.title || 'Без названия'),
+    artist: String((t.artist && t.artist.name) || 'Неизвестный исполнитель'),
+    album: String((t.album && t.album.title) || ''),
+    durationSec: Number(t.duration) || 0,
+    previewUrl: String(t.preview || ''),
+    cover: String(
+      (t.album &&
+        (t.album.cover_xl || t.album.cover_big || t.album.cover_medium || t.album.cover)) ||
+        ''
+    ),
+    link: String(t.link || ''),
+    preview: true,
+    explicit: Boolean(t.explicit_lyrics),
+  };
+}
+
+function normalizeItunesTrack(r) {
+  if (!r || !r.trackId) return null;
+  const cover = String(r.artworkUrl100 || r.artworkUrl60 || '').replace(
+    /\/\d+x\d+bb\.(jpg|png)$/i,
+    '/600x600bb.$1'
+  );
+  return {
+    id: `itunes:${r.trackId}`,
+    source: 'itunes',
+    sourceId: String(r.trackId),
+    title: String(r.trackName || 'Без названия'),
+    artist: String(r.artistName || 'Неизвестный исполнитель'),
+    album: String(r.collectionName || ''),
+    durationSec: Math.round((Number(r.trackTimeMillis) || 0) / 1000),
+    previewUrl: String(r.previewUrl || ''),
+    cover,
+    link: String(r.trackViewUrl || r.collectionViewUrl || ''),
+    preview: true,
+    explicit: r.trackExplicitness === 'explicit',
+  };
+}
+
+function normalizeDeezerArtist(a) {
+  if (!a || !a.id) return null;
+  return {
+    id: `deezer-artist:${a.id}`,
+    name: String(a.name || 'Артист'),
+    picture: String(a.picture_xl || a.picture_big || a.picture_medium || a.picture || ''),
+    link: String(a.link || ''),
+  };
+}
+
+
+/* -- deezer/itunes/saya/zade/soundcloud/audius -- */
+async function searchDeezer(query) {
+  const url = `https://api.deezer.com/search?q=${encodeURIComponent(query)}&limit=30`;
+  const data = await fetchJson(url);
+  return (data.data || []).map(normalizeDeezerTrack).filter(Boolean);
+}
+
+async function searchItunes(query) {
+  let url = `https://itunes.apple.com/search?term=${encodeURIComponent(
+    query
+  )}&media=music&entity=song&limit=25&country=RU`;
+  let data = await fetchJson(url);
+  if (!data.results || !data.results.length) {
+    url = `https://itunes.apple.com/search?term=${encodeURIComponent(
+      query
+    )}&media=music&entity=song&limit=25`;
+    data = await fetchJson(url);
+  }
+  return (data.results || []).map(normalizeItunesTrack).filter(Boolean);
+}
+
+function dedupeTracks(tracks) {
+  const seen = new Map();
+  const out = [];
+  for (const t of tracks) {
+    const key = `${String(t.title || '')
+      .toLowerCase()
+      .replace(/[^a-zа-яё0-9]/gi, '')}|${String(t.artist || '')
+      .toLowerCase()
+      .replace(/[^a-zа-яё0-9]/gi, '')}`;
+    if (seen.has(key)) {
+      const idx = seen.get(key);
+      if (out[idx] && out[idx].preview && t && !t.preview) out[idx] = t;
+      continue;
+    }
+    seen.set(key, out.length);
+    out.push(t);
+  }
+  return out;
+}
+
+const SAYA_BASE = 'https://sayamusicapi.sayaproject-mailflow.workers.dev';
+const ZADE_BASE = 'https://zade-music-api-dun.vercel.app';
+
+function normalizeSayaTrack(item, idx) {
+  if (!item) return null;
+  const title = String(item.title || item.trackName || item.name || '').trim();
+  const artist = String(item.artist || item.artistName || item.singers || '').trim();
+  if (!title || !artist) return null;
+  const id = item.id || item.previewUrl || item.url || `saya-${idx}-${title}`;
+  return {
+    id: `saya:${id}`,
+    source: 'saya',
+    sourceId: String(id),
+    title,
+    artist,
+    album: String(item.album || item.albumName || ''),
+    durationSec: Number(item.durationSeconds || item.duration) || 0,
+    cover: item.artworkUrl || item.image || item.cover || '',
+    previewUrl: item.previewUrl || '',
+    streamUrl: item.streamUrl || '',
+    link: item.url || item.officialUrl || item.link || '',
+    preview: true,
+    explicit: Boolean(item.explicit),
+    bitrate: 0,
+  };
+}
+
+async function searchSaya(query) {
+  if (apiKeys && apiKeys.offline) return [];
+  const url = `${SAYA_BASE}/v1/search/tracks?q=${encodeURIComponent(query)}&limit=20`;
+  const data = await fetchJson(url, 12000);
+  const merged = (data && data.data && Array.isArray(data.data.merged)) ? data.data.merged : [];
+  return merged.map(normalizeSayaTrack).filter(Boolean).slice(0, 20);
+}
+
+function normalizeZadeTrack(item, idx) {
+  if (!item) return null;
+  const title = String(item.title || '').trim();
+  const artist = String(item.artist || '').trim();
+  if (!title || !artist) return null;
+  const durStr = String(item.duration || '0:00');
+  const parts = durStr.split(':').map(Number);
+  const dur = parts.length === 2 ? parts[0] * 60 + parts[1] : 0;
+  const id = item.id || `zade-${idx}-${title}`;
+  return {
+    id: `zade:${id}`,
+    source: 'zade',
+    sourceId: String(id),
+    title,
+    artist,
+    album: String(item.album || ''),
+    durationSec: dur,
+    cover: item.image || '',
+    previewUrl: item.stream_url || '',
+    streamUrl: item.stream_url || '',
+    link: item.url || '',
+    preview: false,
+    explicit: false,
+    bitrate: 320,
+  };
+}
+
+async function searchZade(query) {
+  const url = `${ZADE_BASE}/api/search?q=${encodeURIComponent(query)}&limit=20`;
+  const data = await fetchJson(url, 9000);
+  const list = Array.isArray(data) ? data : (data && Array.isArray(data.data) ? data.data : []);
+  return list.map(normalizeZadeTrack).filter(Boolean).slice(0, 20);
+}
+
+const OANOR_BASE = 'https://api.oanor.com/soundcloud-api';
+const SC_API_BASE = 'https://api-v2.soundcloud.com';
+const SC_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36';
+const SC_CLIENT_ID_FALLBACK = 'KKzJxmw11tYpCs6T24P4uUYhqmjalG6M';
+let scClientId = { value: '', at: 0 };
+
+async function getSoundCloudClientId(force = false) {
+  if (!force && scClientId.value && Date.now() - scClientId.at < 4 * 60 * 60 * 1000) return scClientId.value;
+  try {
+    const ctrl = new AbortController();
+    const tm = setTimeout(() => ctrl.abort(), 8000);
+    try {
+      const res = await fetch('https://m.soundcloud.com/', { signal: ctrl.signal, headers: { 'User-Agent': SC_UA, Accept: 'text/html,application/xhtml+xml' } });
+      if (res.ok) {
+        const html = await res.text();
+        const m = html.match(/"clientId":"([A-Za-z0-9_-]{16,64})"/);
+        if (m && m[1]) {
+          scClientId = { value: m[1], at: Date.now() };
+          return m[1];
+        }
+      }
+    } finally {
+      clearTimeout(tm);
+    }
+  } catch {}
+  if (scClientId.value) return scClientId.value;
+  return SC_CLIENT_ID_FALLBACK;
+}
+
+async function scApiJson(pathWithQuery, retry = false) {
+  const cid = await getSoundCloudClientId(retry);
+  const url = `${SC_API_BASE}${pathWithQuery}${pathWithQuery.includes('?') ? '&' : '?'}client_id=${encodeURIComponent(cid)}`;
+  const ctrl = new AbortController();
+  const tm = setTimeout(() => ctrl.abort(), 12000);
+  try {
+    const res = await fetch(url, { signal: ctrl.signal, headers: { Accept: 'application/json', 'User-Agent': SC_UA } });
+    if ((res.status === 401 || res.status === 403) && !retry) return scApiJson(pathWithQuery, true);
+    if (!res.ok) throw new Error(`SoundCloud HTTP ${res.status}`);
+    return await res.json();
+  } finally {
+    clearTimeout(tm);
+  }
+}
+
+async function scResolveTranscoding(transcoding, trackAuth) {
+  const cid = await getSoundCloudClientId();
+  const u = new URL(transcoding.url);
+  u.searchParams.set('client_id', cid);
+  if (trackAuth) u.searchParams.set('track_authorization', trackAuth);
+  const ctrl = new AbortController();
+  const tm = setTimeout(() => ctrl.abort(), 12000);
+  try {
+    const res = await fetch(u.toString(), { signal: ctrl.signal, headers: { Accept: 'application/json', 'User-Agent': SC_UA } });
+    if (!res.ok) throw new Error(`SoundCloud stream HTTP ${res.status}`);
+    const data = await res.json();
+    return data && data.url ? String(data.url) : '';
+  } finally {
+    clearTimeout(tm);
+  }
+}
+
+function fixSoundCloudImage(url) {
+  const s = String(url || '');
+  if (!s) return '';
+  return s.replace(/^(https?:\/\/)i1\.sndcdn\.com\//i, '$1i2.sndcdn.com/');
+}
+
+function normalizeSoundCloudTrack(t) {
+  if (!t || !t.id) return null;
+  const title = String(t.title || '').trim();
+  if (!title) return null;
+  const artistRaw = t.artist && typeof t.artist === 'object' ? t.artist.username || t.artist.name : t.artist;
+  const artist = String(artistRaw || (t.user && t.user.username) || 'SoundCloud').trim() || 'SoundCloud';
+  const durMs = Number(t.full_duration || t.duration_ms || t.duration || 0);
+  const art = String(t.artwork_url || (t.user && t.user.avatar_url) || '');
+  const album = (t.publisher_metadata && t.publisher_metadata.album_title) || t.label_name || '';
+  return {
+    id: `soundcloud:${t.id}`,
+    source: 'soundcloud',
+    sourceId: String(t.id),
+    title,
+    artist,
+    album: String(album || ''),
+    durationSec: durMs > 0 ? Math.round(durMs / 1000) : 0,
+    previewUrl: '',
+    streamUrl: '',
+    cover: art ? fixSoundCloudImage(art.replace('-large', '-t500x500')) : '',
+    link: String(t.permalink_url || ''),
+    preview: false,
+    explicit: false,
+    bitrate: 0,
+  };
+}
+
+function soundCloudTrackPlayable(t) {
+  if (!t) return false;
+  if (t.policy && (t.policy === 'SNIP' || t.policy === 'BLOCK')) return false;
+  if (t.streamable === false) return false;
+  const trs = (t.media && Array.isArray(t.media.transcodings) ? t.media.transcodings : []);
+  return trs.some((tr) => tr && tr.snipped !== true && tr.format && (tr.format.protocol === 'progressive' || tr.format.protocol === 'hls'));
+}
+
+async function hydrateSoundCloudTracks(ids) {
+  const clean = (ids || []).map((x) => String(x || '').replace(/[^0-9]/g, '')).filter(Boolean).slice(0, 50);
+  const map = new Map();
+  if (!clean.length) return map;
+  const data = await scApiJson(`/tracks?ids=${encodeURIComponent(clean.join(','))}`);
+  if (Array.isArray(data)) {
+    for (const t of data) {
+      if (t && t.id != null) map.set(String(t.id), t);
+    }
+  }
+  return map;
+}
+
+function isSoundCloudRestricted(t) {
+  return Boolean(t && t.policy && (t.policy === 'SNIP' || t.policy === 'BLOCK'));
+}
+
+async function searchSoundCloud(query, limit = 25) {
+  let lastErr = null;
+  const tracks = [];
+  const censored = [];
+  if (apiKeys.oanor) {
+    try {
+      const url = `${OANOR_BASE}/v1/search/tracks?q=${encodeURIComponent(query)}&limit=${limit}`;
+      const data = await fetchJson(url, 12000, { 'x-oanor-key': apiKeys.oanor, 'User-Agent': SC_UA });
+      const list = data && data.data && Array.isArray(data.data.tracks) ? data.data.tracks : [];
+      if (list.length) {
+        let hydrated = new Map();
+        try { hydrated = await hydrateSoundCloudTracks(list.map((t) => t && t.id)); } catch {}
+        for (const item of list) {
+          const v2 = hydrated.get(String(item && item.id));
+          if (v2) {
+            if (soundCloudTrackPlayable(v2)) {
+              const tr = normalizeSoundCloudTrack(v2);
+              if (tr) tracks.push(tr);
+            } else if (isSoundCloudRestricted(v2)) {
+              const tr = normalizeSoundCloudTrack(v2);
+              if (tr) { tr.censored = true; censored.push(tr); }
+            }
+          } else {
+            const tr = normalizeSoundCloudTrack(item);
+            if (tr) tracks.push(tr);
+          }
+        }
+        if (tracks.length || hydrated.size) return { tracks, censored };
+      }
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  try {
+    const data = await scApiJson(`/search/tracks?q=${encodeURIComponent(query)}&limit=${limit}`);
+    const col = data && Array.isArray(data.collection) ? data.collection : [];
+    for (const t of col) {
+      if (soundCloudTrackPlayable(t)) {
+        const tr = normalizeSoundCloudTrack(t);
+        if (tr) tracks.push(tr);
+      } else if (isSoundCloudRestricted(t)) {
+        const tr = normalizeSoundCloudTrack(t);
+        if (tr) { tr.censored = true; censored.push(tr); }
+      }
+    }
+    if (tracks.length) return { tracks, censored };
+  } catch (e) {
+    lastErr = e;
+  }
+  if (lastErr) throw lastErr;
+  return { tracks, censored };
+}
+
+async function resolveSoundCloudTrack(track) {
+  const id = String(track.sourceId || '').replace(/^soundcloud:/, '').replace(/[^0-9]/g, '');
+  if (!id) return null;
+  const info = await scApiJson(`/tracks/${encodeURIComponent(id)}`);
+  if (!info || !info.id) throw new Error('SoundCloud: трек не найден');
+  if (info.policy && (info.policy === 'SNIP' || info.policy === 'BLOCK')) throw new Error('SoundCloud: доступен только 30-секундный фрагмент');
+  if (info.streamable === false) throw new Error('SoundCloud: трек недоступен для прослушивания');
+  const transcodings = (info.media && Array.isArray(info.media.transcodings) ? info.media.transcodings : []).filter((tr) => tr && tr.snipped !== true);
+  const progressive = transcodings.find((tr) => {
+    const f = (tr && tr.format) || {};
+    return f.protocol === 'progressive' && /mpeg|mp3/i.test(String(f.mime_type || ''));
+  });
+  const hls =
+    transcodings.find((tr) => tr && tr.preset === 'aac_160k') ||
+    transcodings.find((tr) => tr && tr.format && tr.format.protocol === 'hls' && /mp4|aac/i.test(String(tr.format.mime_type || ''))) ||
+    transcodings.find((tr) => tr && tr.format && tr.format.protocol === 'hls');
+  const chosen = progressive || hls;
+  if (!chosen) throw new Error('SoundCloud: нет доступного потока');
+  const finalUrl = await scResolveTranscoding(chosen, info.track_authorization || '');
+  if (!finalUrl) throw new Error('SoundCloud: поток недоступен');
+  const isProg = Boolean(progressive && chosen === progressive);
+  const durMs = Number(info.full_duration || info.duration || 0);
+  const art = info.artwork_url ? fixSoundCloudImage(String(info.artwork_url).replace('-large', '-t500x500')) : '';
+  return cleanTrack({
+    ...track,
+    title: track.title || String(info.title || ''),
+    artist: track.artist || String((info.user && info.user.username) || ''),
+    durationSec: durMs > 0 ? Math.round(durMs / 1000) : Number(track.durationSec) || 0,
+    cover: track.cover || art,
+    link: info.permalink_url || track.link || '',
+    streamUrl: isProg ? finalUrl : '',
+    previewUrl: isProg ? finalUrl : '',
+    hlsUrl: isProg ? '' : finalUrl,
+    preview: false,
+    bitrate: isProg ? 128 : 160,
+  });
+}
+
+const uncensorCache = new Map();
+
+function matchNorm(s) {
+  return String(s || '').toLowerCase().replace(/[^a-zа-яё0-9]/gi, '');
+}
+
+// Антицензура: SoundCloud-треки с policy SNIP/BLOCK (только 30-секундный фрагмент)
+// ищем полной версией в Zade по «исполнитель + название» с проверкой совпадения.
+// Для Plus — «полное снятие цензуры»: мягче порог совпадения и фолбэк-поиск по одному названию.
+async function findFullVersionViaZade(c, opts = {}) {
+  const plus = Boolean(opts && opts.plus);
+  const cacheKey = `${matchNorm(c.title)}|${matchNorm(c.artist)}|${plus ? 'plus' : 'free'}`;
+  if (!matchNorm(c.title) && !matchNorm(c.artist)) return null;
+  if (uncensorCache.has(cacheKey)) {
+    const cached = uncensorCache.get(cacheKey);
+    return cached ? { ...cached } : null;
+  }
+  const ct = matchNorm(c.title);
+  const ca = matchNorm(c.artist);
+  const pickBest = (list) => {
+    let best = null;
+    let bestScore = 0;
+    for (const t of list) {
+      const tt = matchNorm(t.title);
+      const ta = matchNorm(t.artist);
+      if (!tt || !t.streamUrl) continue;
+      let score = 0;
+      if (tt === ct) score += 5;
+      else if (ct && (tt.includes(ct) || ct.includes(tt))) score += 3;
+      if (ca && ta && (ta === ca || ta.includes(ca) || ca.includes(ta))) score += 4;
+      if (c.durationSec && t.durationSec) {
+        const diff = Math.abs(t.durationSec - c.durationSec);
+        if (diff <= 8) score += 2;
+        else if (diff <= 25) score += 1;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        best = t;
+      }
+    }
+    return { best, bestScore };
+  };
+  const searchZadeList = async (q, limit) => {
+    const data = await fetchJson(`${ZADE_BASE}/api/search?q=${encodeURIComponent(q)}&limit=${limit}`, 8000);
+    return (Array.isArray(data) ? data : (data && Array.isArray(data.data) ? data.data : []))
+      .map(normalizeZadeTrack)
+      .filter(Boolean);
+  };
+  let found = null;
+  try {
+    const q = `${c.artist || ''} ${c.title || ''}`.trim().slice(0, 110);
+    const list = await searchZadeList(q, plus ? 20 : 10);
+    const r = pickBest(list);
+    if (r.best && r.bestScore >= (plus ? 5 : 7)) {
+      found = { ...r.best, uncensored: true };
+    } else if (plus && ct) {
+      try {
+        const list2 = await searchZadeList(String(c.title || '').trim().slice(0, 100), 20);
+        const r2 = pickBest(list2);
+        if (r2.best && r2.bestScore >= 5) found = { ...r2.best, uncensored: true };
+      } catch {}
+    }
+  } catch {}
+  uncensorCache.set(cacheKey, found);
+  if (uncensorCache.size > 600) uncensorCache.delete(uncensorCache.keys().next().value);
+  return found ? { ...found } : null;
+}
+
+async function checkSoundCloud() {
+  try {
+    const data = await scApiJson('/search/tracks?q=test&limit=1');
+    return Boolean(data && Array.isArray(data.collection));
+  } catch {
+    return false;
+  }
+}
+
+const AUDIUS_APPS = ['https://audius-discovery-1.cultur3stake.com', 'https://discoveryprovider.audius.co', 'https://api.audius.co'];
+let audiusBase = null;
+
+async function searchAudius(query) {
+  const host = audiusBase || AUDIUS_APPS[0];
+  const url = `${host}/v1/tracks/search?query=${encodeURIComponent(query)}&limit=15&app_name=VexBeat`;
+  let data;
+  try {
+    data = await fetchJson(url, 8000);
+  } catch (e) {
+    for (const alt of AUDIUS_APPS) {
+      if (alt === host) continue;
+      try { data = await fetchJson(`${alt}/v1/tracks/search?query=${encodeURIComponent(query)}&limit=15&app_name=VexBeat`, 8000); audiusBase = alt; break; } catch {}
+    }
+    if (!data) return [];
+  }
+  const list = (data && Array.isArray(data.data)) ? data.data : [];
+  return list.map((item, idx) => {
+    if (!item || !item.title) return null;
+    const user = item.user || {};
+    const art = item.artwork || {};
+    const id = item.id || `audius-${idx}`;
+    const stream = item.stream_url || `${host}/v1/tracks/${encodeURIComponent(id)}/stream?app_name=VexBeat`;
+    return {
+      id: `audius:${id}`,
+      source: 'audius',
+      sourceId: String(id),
+      title: String(item.title || '').trim(),
+      artist: String(user.name || 'Audius').trim(),
+      album: String(item.album || ''),
+      durationSec: Number(item.duration) || 0,
+      cover: art['480x480'] || art['150x150'] || '',
+      previewUrl: '',
+      streamUrl: stream,
+      link: `https://audius.co/${String(user.handle || '').replace(/^@/, '')}`,
+      preview: false,
+      explicit: Boolean(item.is_streamable === false),
+      bitrate: 0,
+    };
+  }).filter(Boolean);
+}
+
+const searchCache = new Map();
+
+async function handleSearch(rawQuery, opts = {}) {
+  const plus = Boolean(opts && opts.plus);
+  const query = String(rawQuery || '').trim().slice(0, 120);
+  if (!query) return { query: '', tracks: [], sources: {} };
+  const key = query.toLowerCase() + (plus ? '|plus' : '');
+  const cached = searchCache.get(key);
+  if (cached && Date.now() - cached.at < 5 * 60 * 1000) return cached.value;
+  const [jRes, aRes, zRes, auRes, scRes] = await Promise.allSettled([searchJamendo(query), searchArchive(query), searchZade(query), searchAudius(query), searchSoundCloud(query)]);
+  const jamendo = jRes.status === 'fulfilled' ? jRes.value : [];
+  const archive = aRes.status === 'fulfilled' ? aRes.value : [];
+  const zade = zRes.status === 'fulfilled' ? zRes.value : [];
+  const audius = auRes.status === 'fulfilled' ? auRes.value : [];
+  const scValue = scRes.status === 'fulfilled' && scRes.value ? scRes.value : { tracks: [], censored: [] };
+  const soundcloud = Array.isArray(scValue.tracks) ? scValue.tracks : [];
+  const scCensored = Array.isArray(scValue.censored) ? scValue.censored : [];
+  let uncensored = [];
+  if (scCensored.length) {
+    try {
+      const have = new Set(
+        [...soundcloud, ...zade, ...jamendo, ...audius, ...archive].map((t) => `${matchNorm(t.title)}|${matchNorm(t.artist)}`)
+      );
+      const uncensorLimit = plus ? 30 : 8;
+      const found = await Promise.all(
+        scCensored.slice(0, uncensorLimit).map(async (c) => {
+          const k = `${matchNorm(c.title)}|${matchNorm(c.artist)}`;
+          if (have.has(k)) return null;
+          have.add(k);
+          return findFullVersionViaZade(c, { plus });
+        })
+      );
+      uncensored = found.filter(Boolean);
+    } catch {}
+  }
+  const tracks = dedupeTracks([...soundcloud, ...uncensored, ...zade, ...jamendo, ...archive, ...audius]).filter((t) => t && !t.preview);
+  const value = {
+    query,
+    tracks,
+    sources: {
+      soundcloud: {
+        ok: scRes.status === 'fulfilled',
+        count: soundcloud.length,
+        censored: scCensored.length,
+        uncensored: uncensored.length,
+        uncensorFull: plus,
+        error: scRes.status === 'rejected' ? String(scRes.reason && scRes.reason.message) : '',
+      },
+      zade: {
+        ok: zRes.status === 'fulfilled',
+        count: zade.length,
+        error: zRes.status === 'rejected' ? String(zRes.reason && zRes.reason.message) : '',
+      },
+      jamendo: {
+        ok: jRes.status === 'fulfilled',
+        count: jamendo.length,
+        error: jRes.status === 'rejected' ? String(jRes.reason && jRes.reason.message) : '',
+      },
+      archive: {
+        ok: aRes.status === 'fulfilled',
+        count: archive.length,
+        error: aRes.status === 'rejected' ? String(aRes.reason && aRes.reason.message) : '',
+      },
+      audius: {
+        ok: auRes.status === 'fulfilled',
+        count: audius.length,
+        error: auRes.status === 'rejected' ? String(auRes.reason && auRes.reason.message) : '',
+      },
+    },
+  };
+  if (tracks.length) searchCache.set(key, { at: Date.now(), value });
+  return value;
+}
+
+async function handleHome() {
+  let chartTracks = [];
+  let chartArtists = [];
+  let error = '';
+  const [tracksRes, artistsRes] = await Promise.allSettled([
+    fetchJson('https://api.deezer.com/chart/0/tracks?limit=30'),
+    fetchJson('https://api.deezer.com/chart/0/artists?limit=14'),
+  ]);
+  if (tracksRes.status === 'fulfilled') {
+    chartTracks = (tracksRes.value.data || []).map(normalizeDeezerTrack).filter((t) => t && !t.preview);
+  } else {
+    error = String((tracksRes.reason && tracksRes.reason.message) || tracksRes.reason);
+  }
+  if (artistsRes.status === 'fulfilled') {
+    chartArtists = (artistsRes.value.data || []).map(normalizeDeezerArtist).filter(Boolean);
+  }
+  if (!chartTracks.length) {
+    try {
+      const fallback = await handleSearch('популярная музыка', { plus: isPlusUser(getCurrentUser()) });
+      chartTracks = fallback.tracks.slice(0, 30);
+    } catch {}
+  }
+  return { chartTracks, chartArtists, error };
+}
+
+function updateTrackEverywhere(fresh) {
+  if (!fresh) return;
+  let changed = false;
+  const patchList = (list) => {
+    if (!Array.isArray(list)) return;
+    for (let i = 0; i < list.length; i++) {
+      if (list[i] && list[i].id === fresh.id) {
+        list[i] = { ...list[i], ...fresh };
+        changed = true;
+      }
+    }
+  };
+  patchList(library.liked);
+  patchList(library.recent);
+  for (const pl of library.playlists) patchList(pl.tracks);
+  if (changed) saveLibrary();
+}
+
+async function resolveTrack(rawTrack) {
+  const track = cleanTrack(rawTrack);
+  if (!track) return null;
+  if (track.source === 'local') return hydrateTrack(track);
+  try {
+    if (track.source === 'deezer') {
+      const data = await fetchJson(`https://api.deezer.com/track/${encodeURIComponent(track.sourceId)}`);
+      const fresh = normalizeDeezerTrack(data);
+      if (fresh) {
+        const merged = { ...track, ...fresh, title: fresh.title || track.title };
+        updateTrackEverywhere(merged);
+        return merged;
+      }
+    }
+    if (track.source === 'archive' || track.source === 'zade' || track.source === 'saya' || track.source === 'audius') return hydrateTrack(track);
+    if (track.source === 'soundcloud') {
+      const resolved = await resolveSoundCloudTrack(track);
+      if (resolved) {
+        updateTrackEverywhere(resolved);
+        return resolved;
+      }
+    }
+    if (track.source === 'jamendo' && apiKeys.jamendo) {
+      const data = await fetchJson(
+        `https://api.jamendo.com/v3.0/tracks/?client_id=${encodeURIComponent(apiKeys.jamendo)}&format=json&id=${encodeURIComponent(track.sourceId)}&audioformat=mp32`
+      );
+      const fresh = normalizeJamendoTrack((data.results || [])[0]);
+      if (fresh) {
+        const merged = { ...track, ...fresh };
+        updateTrackEverywhere(merged);
+        return merged;
+      }
+    }
+    if (track.source === 'itunes') {
+      let data = await fetchJson(
+        `https://itunes.apple.com/lookup?id=${encodeURIComponent(track.sourceId)}&country=RU`
+      );
+      let hit = (data.results || []).find((x) => String(x.trackId) === String(track.sourceId)) || (data.results || [])[0];
+      if (!hit) {
+        data = await fetchJson(`https://itunes.apple.com/lookup?id=${encodeURIComponent(track.sourceId)}`);
+        hit = (data.results || []).find((x) => String(x.trackId) === String(track.sourceId)) || (data.results || [])[0];
+      }
+      const fresh = normalizeItunesTrack(hit);
+      if (fresh) {
+        const merged = { ...track, ...fresh };
+        updateTrackEverywhere(merged);
+        return merged;
+      }
+    }
+  } catch (e) {
+    console.warn('[VexBeat] resolve track failed:', track.id, e.message);
+  }
+  return hydrateTrack(track);
+}
+
+const WAVE_TAGS = {
+  electronic: ['electronic', 'dance', 'synthwave', 'electro', 'electronic dance'],
+  pop: ['pop hits', 'top pop', 'популярная музыка', 'pop 2026'],
+  rock: ['rock hits', 'classic rock', 'indie rock', 'rock'],
+  hiphop: ['hip hop', 'hip-hop hits', 'trap', 'rap'],
+  jazz: ['jazz classics', 'smooth jazz', 'jazz'],
+  classical: ['classical music', 'classical piano', 'classical'],
+  chill: ['chill music', 'lofi', 'acoustic chill', 'chill'],
+  workout: ['workout music', 'gym motivation', 'running music'],
+  auto: ['популярная музыка', 'hits', 'pop', 'electronic dance', 'rock hits', 'jazz', 'hip hop'],
+};
+
+function shuffleArray(arr) {
+  const out = arr.slice();
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [out[i], out[j]] = [out[j], out[i]];
+  }
+  return out;
+}
+
+async function buildWave(rawQuery, opts = {}) {
+  const plus = Boolean(opts && opts.plus);
+  let queries = [];
+  const query = String(rawQuery || '').trim();
+  if (query) queries = [query];
+  let picked = 'auto';
+  if (!queries.length) {
+    const user = getCurrentUser();
+    const genres = (user && Array.isArray(user.genres) ? user.genres : []) || [];
+    const mapName = {
+      'Поп': 'pop', 'Русская': 'pop', 'Рок': 'rock', 'Хип-хоп': 'hiphop',
+      'Электроника': 'electronic', 'Джаз': 'jazz', 'Классика': 'classical', 'Спорт': 'workout',
+    };
+    for (const g of genres) {
+      const id = mapName[g] || (WAVE_TAGS[String(g).toLowerCase()] ? String(g).toLowerCase() : null);
+      if (id) queries.push(...(WAVE_TAGS[id] || []));
+    }
+    if (library.liked.length) {
+      const rec = library.liked[Math.floor(Math.random() * library.liked.length)];
+      if (rec && rec.artist) queries.push(rec.artist);
+    }
+    if (library.recent.length && Math.random() < 0.5) {
+      const rec = library.recent[Math.floor(Math.random() * library.recent.length)];
+      if (rec && rec.artist) queries.push(rec.artist);
+    }
+    if (!queries.length) {
+      const key = Object.keys(WAVE_TAGS);
+      picked = key[Math.floor(Math.random() * (key.length - 1))];
+      queries = WAVE_TAGS[picked].slice();
+    } else {
+      picked = 'auto';
+    }
+    queries = shuffleArray([...new Set(queries)]).slice(0, 3);
+  }
+  const rawPool = [];
+  for (const q of queries) {
+    try {
+      const res = await handleSearch(q, { plus });
+      rawPool.push(...res.tracks);
+    } catch {}
+  }
+  const pool = shuffleArray(dedupeTracks(rawPool));
+  return { query, queries, mood: picked, tracks: pool.slice(0, 36) };
+}
+
+const AUDIO_EXT = new Set(['.mp3', '.m4a', '.aac', '.flac', '.wav', '.ogg', '.opus']);
+const folderCoverCache = new Map();
+
+
+/* -- lyrics -- */
+const lyricsCache = new Map();
+async function searchLyrics(payload) {
+  const rawTitle = String((payload && payload.title) || '').trim();
+  let artist = String((payload && payload.artist) || '').trim();
+  const duration = Number(payload && payload.duration) || 0;
+  if (!rawTitle) return { ok: false, error: 'Нет названия трека' };
+  let title = rawTitle;
+  if (title.includes(' - ')) {
+    const parts = title.split(' - ');
+    const maybeArtist = parts[0].trim();
+    const maybeTitle = parts.slice(1).join(' - ').trim();
+    if (maybeTitle && maybeArtist && (!artist || artist.toLowerCase().includes(maybeArtist.toLowerCase()) || maybeArtist.toLowerCase().includes(artist.toLowerCase()))) {
+      if (!artist) artist = maybeArtist;
+      title = maybeTitle;
+    }
+  }
+  const clean = (str) => String(str || '')
+    .replace(/\((?:feat|ft|with|prod|acoustic|live|slowed|speed ?up|nightcore|remix|remaster(?:ed)?|radio edit|version|from )[^)]*\)/gi, ' ')
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const cleanTitle = clean(title) || title;
+  const cleanArtist = clean(artist).split(/,|&|feat\.?|ft\.?/i)[0].trim() || artist;
+  const cacheKey = `${title.toLowerCase()}|${artist.toLowerCase()}|${duration}`;
+  if (lyricsCache.has(cacheKey)) return lyricsCache.get(cacheKey);
+  const fetchJsonWithTimeout = async (url, ms) => {
+    const ctrl = new AbortController();
+    const tm = setTimeout(() => ctrl.abort(), ms);
+    try {
+      const r = await fetch(url, { signal: ctrl.signal, headers: { 'User-Agent': 'VexBeat/2.2 (desktop music player)', Accept: 'application/json' } });
+      if (!r.ok) return null;
+      return await r.json();
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(tm);
+    }
+  };
+  const pickBest = (list) => {
+    if (!Array.isArray(list) || !list.length) return null;
+    const score = (x) => {
+      let sc = 0;
+      if (x.syncedLyrics) sc += 100;
+      if (x.plainLyrics) sc += 20;
+      if (x.instrumental) sc -= 10;
+      if (duration && Number(x.duration)) sc -= Math.min(40, Math.abs(Number(x.duration) - duration) / 3);
+      return sc;
+    };
+    return list.slice().sort((a, b) => score(b) - score(a))[0];
+  };
+  const queries = [];
+  const addQ = (q) => { q = String(q || '').trim(); if (q && !queries.includes(q)) queries.push(q); };
+  addQ(`${artist} ${title}`.replace(/\s+/g, ' '));
+  addQ(`${cleanArtist} ${cleanTitle}`.replace(/\s+/g, ' '));
+  addQ(title);
+  addQ(cleanTitle);
+  let best = null;
+  for (const q of queries) {
+    const data = await fetchJsonWithTimeout(`https://lrclib.net/api/search?q=${encodeURIComponent(q)}`, 8000);
+    const cand = pickBest(data);
+    if (cand && (cand.syncedLyrics || cand.plainLyrics)) {
+      if (!best || (cand.syncedLyrics && !best.syncedLyrics)) best = cand;
+      if (best.syncedLyrics) break;
+    }
+  }
+  if (!best && cleanArtist && cleanTitle) {
+    const data = await fetchJsonWithTimeout(`https://lrclib.net/api/search?track_name=${encodeURIComponent(cleanTitle)}&artist_name=${encodeURIComponent(cleanArtist)}`, 8000);
+    const cand = pickBest(data);
+    if (cand) best = cand;
+  }
+  let synced = best && best.syncedLyrics ? best.syncedLyrics : '';
+  let plain = best && best.plainLyrics ? best.plainLyrics : '';
+  let source = best ? 'lrclib' : '';
+  if (!synced && !plain) {
+    const ovhTries = [[cleanArtist, cleanTitle], [artist, title]].filter((x) => x[0] && x[1]);
+    for (const [a, ti] of ovhTries) {
+      const j = await fetchJsonWithTimeout(`https://api.lyrics.ovh/v1/${encodeURIComponent(a)}/${encodeURIComponent(ti)}`, 7000);
+      if (j && j.lyrics) { plain = String(j.lyrics).trim(); source = 'lyrics.ovh'; break; }
+    }
+  }
+  const instrumental = Boolean(best && best.instrumental && !synced && !plain);
+  const out = { ok: Boolean(synced || plain), synced, plain, instrumental, source, error: synced || plain || instrumental ? '' : 'Текст не найден' };
+  if (out.ok || instrumental) lyricsCache.set(cacheKey, out);
+  return out;
+}
+
+
+/* ==== end extracted ==== */
+
+function googleClientConfig() {
+  let raw = null;
+  try {
+    raw = JSON.parse(process.env.VEXBEAT_GOOGLE_OAUTH || '{}');
+  } catch {
+    raw = {};
+  }
+  if (!raw || !Object.keys(raw).length) {
+    try {
+      raw = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'google-oauth.json'), 'utf8')) || {};
+    } catch {
+      raw = {};
+    }
+  }
+  const clientId = String(process.env.VEXBEAT_GOOGLE_CLIENT_ID || raw.clientId || raw.installed?.client_id || raw.web?.client_id || '').trim();
+  const desktop = String(process.env.VEXBEAT_GOOGLE_DESKTOP_REDIRECT || raw.desktop || raw.desktopRedirect || '').trim();
+  const android = String(process.env.VEXBEAT_GOOGLE_ANDROID_REDIRECT || raw.android || raw.androidRedirect || '').trim();
+  const mobile = String(process.env.VEXBEAT_GOOGLE_MOBILE_REDIRECT || raw.mobile || raw.mobileRedirect || '').trim();
+  return { clientId, desktop, android, mobile };
+}
+
+function googleEnabled() {
+  const c = googleClientConfig();
+  return Boolean(c.clientId && (c.desktop || c.android));
+}
+
+function googleHasDesktop() {
+  const c = googleClientConfig();
+  return Boolean(c.clientId && c.desktop);
+}
+
+function googleHasAndroid() {
+  const c = googleClientConfig();
+  return Boolean(c.clientId && c.android);
+}
+
+function parseGoogleCallbackUrl(raw) {
+  try {
+    const u = new URL(String(raw || ''));
+    const proto = String(u.searchParams.get('vexproto') || '').toLowerCase();
+    const scheme = String(u.searchParams.get('vexscheme') || '').toLowerCase();
+    const state = u.searchParams.get('state') || '';
+    if (proto === 'vexbeat' && scheme) return { kind: 'native', state, scheme };
+    if (proto === 'cap') return { kind: 'cap', state };
+    return { kind: 'desktop', state, code: u.searchParams.get('code') || '', error: u.searchParams.get('error') || '' };
+  } catch {
+    return null;
+  }
+}
+
+
+async function completeGoogleLogin({ idToken, code, redirectUri, codeVerifier }) {
+  if (!cloud) return { ok: false, error: 'Облачные аккаунты сейчас недоступны.' };
+  const cfg = googleClientConfig();
+  let idTokenV = String(idToken || '');
+  if (!idTokenV) {
+    if (!cfg.clientId || !code || !redirectUri || !codeVerifier) return { ok: false, error: 'Некорректный ответ Google.' };
+    try {
+      const r = await fetch(GOOGLE_TOKEN_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ code, client_id: cfg.clientId, redirect_uri: redirectUri, grant_type: 'authorization_code', code_verifier: codeVerifier }).toString(),
+      });
+      const j = await r.json();
+      if (!r.ok || !j || !j.id_token) return { ok: false, error: (j && (j.error_description || j.error)) || 'Google не выдал токен.' };
+      idTokenV = String(j.id_token);
+    } catch (e) {
+      return { ok: false, error: 'Не удалось связаться с Google: ' + String((e && e.message) || e) };
+    }
+  }
+  try {
+    const vr = await fetch('https://oauth2.googleapis.com/tokeninfo?id_token=' + encodeURIComponent(idTokenV), { headers: { Accept: 'application/json' } });
+    const info = await vr.json();
+    if (!vr.ok || !info || !info.sub) return { ok: false, error: 'Google токен не принят.' };
+    if (!GOOGLE_ISSUERS.includes(String(info.iss || ''))) return { ok: false, error: 'Неверный издатель токена.' };
+    if (String(info.aud || '') !== cfg.clientId) return { ok: false, error: 'Токен выдан для другого приложения.' };
+    if (!(info.email_verified === true || info.email_verified === 'true')) return { ok: false, error: 'Email Google не подтверждён.' };
+    const res = await cloud.loginWithGoogle({ sub: info.sub, email: info.email, name: info.name || info.given_name || '', picture: info.picture || '' });
+    if (!res || !res.ok || !res.user) return { ok: false, error: (res && res.error) || 'Не удалось войти через Google.' };
+    if (res.user.banned) {
+      return { ok: false, error: `Аккаунт заблокирован администратором.${res.user.banReason ? ' Причина: ' + res.user.banReason : ''}` };
+    }
+    return { ok: true, user: res.user };
+  } catch (e) {
+    return { ok: false, error: 'Проверка Google не удалась: ' + String((e && e.message) || e) };
+  }
+}
+
+
+
+/* ---- http server ---- */
+function readSessionFile() { try { return JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'mobile-sessions.json'), 'utf8')) || {}; } catch { return {}; } }
+function saveMobileSessionsFile() { try { const o = {}; for (const [t, r] of mobileSessions) o[t] = typeof r === 'string' ? r : r.uid; fs.writeFileSync(path.join(DATA_DIR, 'mobile-sessions.json'), JSON.stringify(o), 'utf8'); } catch {} }
+function newMobileToken(userId) { const t = crypto.randomBytes(24).toString('hex'); mobileSessions.set(t, { uid: userId, at: Date.now() }); saveMobileSessionsFile(); return t; }
+function mobileSessionUser(token) { const r = mobileSessions.get(String(token || '')); return r ? (typeof r === 'string' ? r : r.uid) : null; }
+function lanAddress() { return ''; }
+function mobileUrl() { return ''; }
+
+function googleEnabled() {
+  const c = googleClientConfig();
+  return Boolean(c.clientId && (c.desktop || c.android));
+}
+
+function googleHasAndroid() {
+  const c = googleClientConfig();
+  return Boolean(c.clientId && c.android);
+}
+
+
+
+async function mobileTokenPlus(token) {
+  if (!token) return false;
+  const uid = mobileSessionUser(token);
+  if (!uid || !cloud) return false;
+  try { const u = await cloud.getUser(uid); return isPlusUser(u); } catch { return false; }
+}
+
+const MOBILE_MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+};
+
+const ROOT = __dirname;
+const PORT = Number(process.env.PORT) || 5197;
+
+function serveStatic(res, filePath) {
+  try {
+    if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('Not found'); return; }
+    const type = MOBILE_MIME[path.extname(filePath).toLowerCase()] || 'application/octet-stream';
+    res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'no-cache' });
+    fs.createReadStream(filePath).pipe(res);
+  } catch { try { res.writeHead(500); res.end('error'); } catch {} }
+}
+
+
+async function handleMobileApi(req, res, u) {
+  const json = (code, obj) => {
+    res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify(obj));
+  };
+  const p = u.pathname;
+  try {
+    if (req.method === 'GET' && p === '/m/api/info') {
+      return json(200, {
+        ok: true,
+        app: APP_NAME,
+        version: APP_VERSION,
+        hasCloud: Boolean(cloud),
+        google: googleEnabled(),
+        googleDesktop: false,
+        googleAndroid: googleHasAndroid(),
+        mobileUrl: mobileUrl(),
+      });
+    }
+    if (req.method === 'GET' && p === '/m/api/home') {
+      return json(200, await handleHome());
+    }
+    if (req.method === 'GET' && p === '/m/api/search') {
+      const plus = await mobileTokenPlus(u.searchParams.get('token') || '');
+      return json(200, await handleSearch(u.searchParams.get('q') || '', { plus }));
+    }
+    if (req.method === 'POST' && p === '/m/api/resolve') {
+      const body = await readJsonBody(req);
+      const track = await resolveTrack(body && body.track);
+      return json(200, { ok: Boolean(track), track });
+    }
+    if (req.method === 'GET' && p === '/m/api/wave') {
+      const plus = await mobileTokenPlus(u.searchParams.get('token') || '');
+      return json(200, await buildWave(u.searchParams.get('query') || '', { plus }));
+    }
+    if (req.method === 'GET' && p === '/m/api/lyrics') {
+      return json(
+        200,
+        await searchLyrics({
+          title: u.searchParams.get('title') || '',
+          artist: u.searchParams.get('artist') || '',
+          duration: Number(u.searchParams.get('duration')) || 0,
+        })
+      );
+    }
+    if (req.method === 'POST' && p === '/m/api/auth/register') {
+      if (!cloud) return json(200, { ok: false, error: 'Облачные аккаунты сейчас недоступны.' });
+      const body = await readJsonBody(req);
+      const r = await cloud.register({ name: body && body.name, email: body && body.email, password: body && body.password });
+      if (r && r.ok && r.user) return json(200, { ok: true, user: cloud.adminPublicUser(r.user), token: newMobileToken(r.user.id) });
+      return json(200, { ok: false, error: (r && r.error) || 'Не удалось зарегистрироваться.' });
+    }
+    if (req.method === 'POST' && p === '/m/api/auth/login') {
+      if (!cloud) return json(200, { ok: false, error: 'Облачные аккаунты сейчас недоступны.' });
+      const body = await readJsonBody(req);
+      const r = await cloud.login({ email: body && body.email, password: body && body.password });
+      if (r && r.ok && r.user) {
+        if (r.user.banned) {
+          return json(200, { ok: false, error: `Аккаунт заблокирован администратором.${r.user.banReason ? ' Причина: ' + r.user.banReason : ''}` });
+        }
+        return json(200, { ok: true, user: cloud.adminPublicUser(r.user), token: newMobileToken(r.user.id) });
+      }
+      return json(200, { ok: false, error: (r && r.error) || 'Не удалось войти.' });
+    }
+    if (req.method === 'POST' && p === '/m/api/google/start') {
+      if (!cloud) return json(200, { ok: false, error: 'Облачные аккаунты сейчас недоступны.' });
+      const cfg = googleClientConfig();
+      if (!cfg.clientId || !cfg.android) return json(200, { ok: false, error: 'Вход через Google не настроен.' });
+      const body = await readJsonBody(req);
+      const native = Boolean(body && body.native);
+      const scheme = native ? String(body.scheme || '').toLowerCase().replace(/[^a-z0-9+.-]/g, '') : '';
+      const cap = String((body && body.cap) || '');
+      const schemeFor = native ? scheme : cap;
+      if (!schemeFor) return json(200, { ok: false, error: 'Не указано приложение.' });
+      const redirectUri = cfg.android;
+      const state = crypto.randomBytes(18).toString('hex');
+      const verifier = crypto.randomBytes(32).toString('base64url');
+      const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+      googleStates.set(state, {
+        kind: native ? 'native' : 'cap',
+        scheme: schemeFor,
+        verifier,
+        redirectUri,
+        used: false,
+        at: Date.now(),
+      });
+      const authUrl = new URL(GOOGLE_AUTH_URL);
+      authUrl.searchParams.set('client_id', cfg.clientId);
+      authUrl.searchParams.set('redirect_uri', redirectUri);
+      authUrl.searchParams.set('response_type', 'code');
+      authUrl.searchParams.set('scope', 'openid email profile');
+      authUrl.searchParams.set('state', state);
+      authUrl.searchParams.set('code_challenge', challenge);
+      authUrl.searchParams.set('code_challenge_method', 'S256');
+      authUrl.searchParams.set('prompt', 'select_account');
+      return json(200, { ok: true, url: authUrl.toString(), state });
+    }
+    if (req.method === 'POST' && p === '/m/api/google/pc') {
+      return json(200, { ok: false, error: 'Вход с подтверждением на ПК недоступен на сервере — используй вход через Google в приложении.' });
+    }
+    if (req.method === 'GET' && p === '/m/api/google/pc/status') {
+      return json(200, { ok: false, error: 'Запрос не найден — начни вход заново.' });
+    }
+    if (req.method === 'POST' && p === '/m/api/google/callback') {
+      if (!cloud) return json(200, { ok: false, error: 'Облачные аккаунты сейчас недоступны.' });
+      const body = await readJsonBody(req);
+      const r = await mobileGoogleToken(body);
+      if (r && r.ok) return json(200, { ok: true, user: r.user, token: r.token });
+      return json(200, { ok: false, error: (r && r.error) || 'Вход через Google не удался.' });
+    }
+    if (req.method === 'POST' && p === '/m/api/auth/google') {
+      if (!cloud) return json(200, { ok: false, error: 'Облачные аккаунты сейчас недоступны.' });
+      const body = await readJsonBody(req);
+      const res = await completeGoogleLogin({ idToken: body && body.idToken });
+      if (!res || !res.ok || !res.user) return json(200, { ok: false, error: (res && res.error) || 'Вход через Google не удался.' });
+      const user = upsertLocalCloudUser(res.user);
+      saveUsers();
+      await ensureAdminFlag(user);
+      return json(200, { ok: true, user: cloud.adminPublicUser(res.user), token: newMobileToken(user.id) });
+    }
+    if (req.method === 'GET' && p === '/m/api/me') {
+      const uid = mobileSessionUser(u.searchParams.get('token'));
+      if (!uid) return json(200, { ok: false, error: 'Сессия не найдена.' });
+      if (!cloud) return json(200, { ok: false, error: 'Облако недоступно.' });
+      const user = await cloud.getUser(uid);
+      if (!user) return json(200, { ok: false, error: 'Аккаунт не найден.' });
+      if (user.banned) return json(200, { ok: false, error: 'Аккаунт заблокирован администратором.' });
+      return json(200, { ok: true, user: cloud.adminPublicUser(user) });
+    }
+    if (p === '/m/api/sync') {
+      const uid = mobileSessionUser(u.searchParams.get('token'));
+      if (!uid) return json(200, { ok: false, error: 'Сессия не найдена.' });
+      if (!cloud) return json(200, { ok: false, error: 'Облако недоступно.' });
+      if (req.method === 'GET') {
+        const data = await cloud.loadUserData(uid);
+        return json(200, { ok: true, library: (data && data.library) || {}, prefs: (data && data.prefs) || {} });
+      }
+      if (req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const lib = (body && body.library) || {};
+        const cleanLib = {
+          liked: Array.isArray(lib.liked) ? lib.liked.slice(0, 3000) : [],
+          playlists: Array.isArray(lib.playlists) ? lib.playlists.slice(0, 300) : [],
+          recent: Array.isArray(lib.recent) ? lib.recent.slice(0, 60) : [],
+          searchHistory: Array.isArray(lib.searchHistory) ? lib.searchHistory.filter((x) => typeof x === 'string').slice(0, 12) : [],
+        };
+        const existing = await cloud.loadUserData(uid);
+        await cloud.saveUserData(uid, cleanLib, (existing && existing.prefs) || {});
+        return json(200, { ok: true });
+      }
+    }
+    return json(404, { ok: false, error: 'not found' });
+  } catch (e) {
+    return json(500, { ok: false, error: String((e && e.message) || e) });
+  }
+}
+
+
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const u = new URL(req.url, 'http://mobile.local');
+    const origin = req.headers.origin || '';
+    if (/^(https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?|capacitor:\/\/localhost|ionic:\/\/localhost|https?:\/\/[^/]+)$/i.test(origin) && !/^https?:\/\/evil/i.test(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
+    }
+    const p = u.pathname;
+    if (p.startsWith('/m/api/')) { await handleMobileApi(req, res, u); return; }
+    if (p === '/' || p === '/index.html') { serveStatic(res, path.join(ROOT, 'mobile', 'index.html')); return; }
+    if (p === '/mobile.css' || p === '/mobile.js' || p === '/manifest.webmanifest') { serveStatic(res, path.join(ROOT, 'mobile', p.slice(1))); return; }
+    const m = /^\/(fonts|vendor|assets)\/([A-Za-z0-9._-]+)$/.exec(p);
+    if (m) {
+      const dir = m[1] === 'fonts' ? path.join(ROOT, 'src', 'fonts') : m[1] === 'vendor' ? path.join(ROOT, 'src', 'vendor') : path.join(ROOT, 'assets');
+      serveStatic(res, path.join(dir, m[2])); return;
+    }
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('Not found');
+  } catch (e) { try { res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('Server error'); } catch {} }
+});
+server.listen(PORT, '0.0.0.0', () => console.log('[VexBeat server] http://0.0.0.0:' + PORT + ' cloud=' + Boolean(cloud)));

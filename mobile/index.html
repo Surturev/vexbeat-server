@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
+  <meta name="theme-color" content="#000000" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="VexBeat" />
+  <link rel="manifest" href="manifest.webmanifest" />
+  <link rel="apple-touch-icon" href="assets/icon-512.png" />
+  <link rel="icon" href="assets/icon.png" />
+  <link rel="stylesheet" href="mobile.css" />
+  <title>VexBeat</title>
+</head>
+<body>
+  <div class="island-mock" aria-hidden="true"></div>
+  <div id="app">
+    <header class="topbar" id="topbar">
+      <div class="brand" data-action="tab" data-tab="home">vexbeat</div>
+      <div class="top-actions">
+        <button class="icon-btn" data-action="tab" data-tab="search" aria-label="Поиск">
+          <svg viewBox="0 0 24 24"><circle cx="10.7" cy="10.7" r="6.6"/><path d="m15.8 15.8 4.7 4.7"/></svg>
+        </button>
+        <button class="avatar-btn" id="topAvatar" data-action="tab" data-tab="profile" aria-label="Профиль">V</button>
+      </div>
+    </header>
+    <main id="main" class="main"></main>
+    <div id="miniplayer" class="miniplayer" hidden></div>
+    <nav class="tabbar" id="tabbar" aria-label="Разделы"></nav>
+    <section id="sheet" class="sheet" hidden aria-label="Сейчас играет"></section>
+    <div id="modal" class="modal" hidden></div>
+    <div id="toast" class="toast" hidden></div>
+  </div>
+  <script src="vendor/hls.min.js"></script>
+  <script src="mobile.js"></script>
+</body>
+</html>

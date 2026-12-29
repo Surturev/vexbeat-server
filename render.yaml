@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: vexbeat-server
+    runtime: node
+    plan: free
+    buildCommand: npm install --omit=dev
+    startCommand: npm start
+    healthCheckPath: /m/api/info
+    envVars:
+      - key: VEXBEAT_CLOUD_DB_URL
+        sync: false
+      - key: VEXBEAT_GOOGLE_OAUTH
+        sync: false
+      - key: VEXBEAT_CLIENT_ID
+        sync: false
+      - key: VEXBEAT_GOOGLE_ANDROID_REDIRECT
+        sync: false
+      - key: VEXBEAT_GOOGLE_MOBILE_REDIRECT
+        sync: false
