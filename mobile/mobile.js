@@ -28,10 +28,14 @@
   const APP_SCHEME = 'vexbeat';
   const IS_NATIVE = (location.protocol === 'https:' || /^https?:\/\/(localhost|127\.0\.0\.1)$/.test(location.origin)) && Boolean(window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform());
   const SERVER_KEY = 'vb_m_server';
+  // Compile-time hosted backend (set by scripts/build-android.ps1 when deploying VexBeat server).
+  // When empty, the Android app asks for a server address on first launch.
+  const DEFAULT_SERVER = 'https://vexbeat-server.onrender.com';
   let googleBusy = false;
   function serverBase() {
     if (!IS_NATIVE) return '';
-    return String(LS.get(SERVER_KEY, '') || '').trim().replace(/\/+$/, '');
+    const saved = String(LS.get(SERVER_KEY, '') || '').trim().replace(/\/+$/, '');
+    return saved || DEFAULT_SERVER;
   }
   function normalizeServer(input) {
     let s = String(input || '').trim();
