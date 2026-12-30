@@ -190,6 +190,10 @@
     islandOpen: false,
     sleepAt: 0,
     banned: {},
+    disliked: (function () {
+      const d = LS.get('vb_m_wave_dislike', null) || {};
+      return { ids: d.ids && typeof d.ids === 'object' ? d.ids : {}, artists: d.artists && typeof d.artists === 'object' ? d.artists : {} };
+    })(),
     shelfCovers: LS.get('vb_m_shelves', {}),
     shelfBusy: false,
     prefs: Object.assign({ island: true, islandOverlay: true, floatMini: true, waveAnim: true, haptic: true }, LS.get('vb_m_prefs', {})),
@@ -380,7 +384,8 @@
       const res = await apiGet('/m/api/wave?' + waveRequestQuery());
       if (res && res.tracks && res.tracks.length) {
         const have = new Set(state.queue.map((t) => t.id));
-        const extra = res.tracks.filter((t) => t && !have.has(t.id) && !(state.banned && state.banned[t.id]));
+        const dislikedIds = (state.disliked && state.disliked.ids) || {};
+        const extra = res.tracks.filter((t) => t && t.id && !have.has(t.id) && !(state.banned && state.banned[t.id]) && !dislikedIds[t.id]);
         if (extra.length) { state.queue.push(...extra); return true; }
       }
     } catch {}
@@ -820,7 +825,9 @@
       ? `<div class="mmix-cover ${t.cover ? '' : 'no-cover'}" data-action="open-sheet" role="button" aria-label="Открыть плеер">${coverHtml(t)}</div>`
       : `<button class="mmix-cover no-cover mmix-start" data-action="wave-main" aria-label="Запустить волну">${ICON.wave}</button>`;
     const title = t ? t.title : 'Моя волна';
-    const artist = t ? t.artist : 'Подберём треки под настроение';
+    const waveSeeds = state.wave && state.wave.seeds ? state.wave.seeds : null;
+    const tasteBits = waveSeeds ? [...(waveSeeds.artists || []).slice(0, 2), ...(waveSeeds.tags || []).slice(0, 2)] : [];
+    const artist = t ? t.artist : (tasteBits.length ? 'По твоим прослушиваниям: ' + tasteBits.join(', ') : 'Подберём треки под настроение');
     const liked = t && isLiked(t.id);
     const avatar = state.user && state.user.avatar
       ? `<img src="${esc(state.user.avatar)}" alt="" referrerpolicy="no-referrer">`
@@ -1809,14 +1816,19 @@
     if (state.tab === 'search') renderTabContent();
   }
   const WAVE_TASTE_RE = [
-    ['hardstyle', /hardstyle|хардстайл/i],
+    ['bass', /\bbass\b|bass.?boost|bassline|(?<![а-яё])бас(?:с|ов|овы[йе]|а|ы)?(?![а-яё])/i],
+    ['remix', /\bremix\b|ремикс|mashup|mash-?up/i],
+    ['slowed', /\bslowed\b|sped up|speed up|замедл|ускорен|nightcore/i],
+    ['instrumental', /instrumental|инструментал|без слов|караоке|karaoke/i],
+    ['hardstyle', /hardstyle|хардстайл|rawstyle/i],
     ['hardcore', /hardcore|хардкор/i],
     ['phonk', /phonk|фонк/i],
-    ['rap', /моргенштерн|morgenshtern|\brap\b|рэп|хип-хоп|хип хоп|hip-hop|hip hop|\btrap\b|\bдрилл\b|\bdrill\b/i],
+    ['rap', /моргенштерн|morgenshtern|\brap\b|рэп|хип-хоп|хип хоп|hip-hop|hip hop|\btrap\b|трап|\bдрилл\b|\bdrill\b/i],
     ['techno', /techno|техно/i],
+    ['trance', /\btrance\b|(?<![а-яё])транс(?![а-яё])/i],
     ['house', /deep house|tech house|\bhouse\b|хаус/i],
-    ['dubstep', /dubstep|дабстеп/i],
-    ['dnb', /drum.?n.?bass|drum and bass|\bdnb\b/i],
+    ['dubstep', /dubstep|дабстеп|brostep/i],
+    ['dnb', /drum.?n.?bass|drum and bass|\bdnb\b|liquid dnb/i],
     ['electronic', /electronic|электронн|\belectro\b|synthwave|\bedm\b|dance music/i],
     ['rock', /\brock\b|(?<![а-яё])рок(?![а-яё])|\bmetal\b|металл?/i],
     ['jazz', /\bjazz\b|джаз/i],
@@ -1827,6 +1839,7 @@
   function waveTaste() {
     const artists = new Map();
     const tags = new Map();
+    const normName = (s) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
     const addArtist = (name, w) => {
       const k = String(name || '').replace(/\s+/g, ' ').trim();
       if (!k || k.length < 2 || k.length > 48) return;
@@ -1847,11 +1860,26 @@
     };
     const recent = state.library.recent || [];
     const liked = state.library.liked || [];
-    recent.slice(0, 40).forEach((t, i) => addTrack(t, i < 10 ? 3 : 2));
-    liked.slice(0, 40).forEach((t) => addTrack(t, 2));
-    const topArtists = [...artists.values()].sort((a, b) => b.w - a.w).slice(0, 4).map((x) => x.name);
+    recent.slice(0, 40).forEach((t, i) => addTrack(t, i < 5 ? 5 : i < 15 ? 3 : 2));
+    liked.slice(0, 40).forEach((t) => addTrack(t, 3));
+
+    // Disliked tracks/artists: excluded from seeds and sent to the server as a ban list.
+    const banSet = new Set();
+    const likedDislike = state.disliked || {};
+    const dislikedArts = likedDislike.artists || {};
+    for (const k of Object.keys(dislikedArts)) if (dislikedArts[k]) banSet.add(normName(k));
+    const bannedIds = Object.assign({}, state.banned || {}, likedDislike.ids || {});
+    for (const id of Object.keys(bannedIds)) {
+      if (!bannedIds[id]) continue;
+      const t = findTrackById(id);
+      if (t && t.artist) banSet.add(normName(t.artist));
+    }
+    banSet.delete('');
+
+    const artistList = [...artists.values()].filter((a) => !banSet.has(normName(a.name))).sort((a, b) => b.w - a.w);
+    const topArtists = artistList.slice(0, 4).map((x) => x.name);
     const topTags = [...tags.entries()].sort((a, b) => b[1] - a[1]).filter((x) => x[1] >= 2).slice(0, 3).map((x) => x[0]);
-    return { artists: topArtists, tags: topTags };
+    return { artists: topArtists, tags: topTags, ban: [...banSet].slice(0, 8) };
   }
   function waveQuery() {
     const list = WAVE_TAGS[state.waveMood] || WAVE_TAGS.auto;
@@ -1871,7 +1899,16 @@
       const taste = waveTaste();
       if (taste.artists.length) sp.set('artists', taste.artists.join('|'));
       if (taste.tags.length) sp.set('tags', taste.tags.join('|'));
-      if (!taste.artists.length && !taste.tags.length) sp.set('query', waveQuery());
+      if (taste.ban.length) sp.set('ban', taste.ban.join('|'));
+      if (taste.artists.length || taste.tags.length) {
+        const heard = (state.library.recent || [])
+          .slice(0, 40)
+          .map((t) => String((t && t.id) || '').slice(0, 48))
+          .filter(Boolean);
+        if (heard.length) sp.set('heard', heard.join('|'));
+      } else {
+        sp.set('query', waveQuery());
+      }
     }
     if (state.token) sp.set('token', state.token);
     return sp.toString();
@@ -1883,11 +1920,15 @@
     render();
     try {
       const res = await apiGet('/m/api/wave?' + waveRequestQuery());
-      state.wave = res;
+      const dislikedIds = (state.disliked && state.disliked.ids) || {};
+      const banned = state.banned || {};
+      const tracks = Array.isArray(res && res.tracks) ? res.tracks.filter((t) => t && t.id && !banned[t.id] && !dislikedIds[t.id]) : [];
+      const waveRes = Object.assign({}, res, { tracks });
+      state.wave = waveRes;
       state.waveLoading = false;
       if (state.tab === 'wave') renderTabContent();
-      if (res && res.tracks && res.tracks.length) {
-        await playQueue(res.tracks, 0);
+      if (waveRes.tracks.length) {
+        await playQueue(waveRes.tracks, 0);
         render();
         toast('Волна запущена');
       } else {
@@ -2576,8 +2617,15 @@
       case 'wave-dislike': {
         haptic(14);
         if (!state.current) { await startWave(false); return; }
+        const disliked = state.current;
         state.banned = state.banned || {};
-        state.banned[state.current.id] = true;
+        state.banned[disliked.id] = true;
+        state.disliked = state.disliked || { ids: {}, artists: {} };
+        state.disliked.ids = state.disliked.ids || {};
+        state.disliked.artists = state.disliked.artists || {};
+        state.disliked.ids[disliked.id] = true;
+        if (disliked.artist) state.disliked.artists[String(disliked.artist).toLowerCase()] = true;
+        LS.set('vb_m_wave_dislike', state.disliked);
         toast('Больше не покажем');
         if (state.queue.filter((t) => !state.banned[t.id]).length) nextTrack();
         else { state.wave = null; state.current = null; state.queue = []; state.idx = -1; audio.pause(); render(); }

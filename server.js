@@ -941,6 +941,55 @@ const WAVE_TAGS = {
   auto: ['популярная музыка', 'hits', 'pop', 'electronic dance', 'rock hits', 'jazz', 'hip hop'],
 };
 
+const WAVE_TAG_QUERIES = {
+  bass: ['bass boosted', 'bass remix', 'bass music'],
+  remix: ['remix', 'bass remix', 'club remix'],
+  slowed: ['slowed reverb', 'slowed and reverb'],
+  instrumental: ['instrumental music', 'instrumental beats'],
+  phonk: ['phonk', 'drift phonk', 'phonk remix'],
+  hardstyle: ['hardstyle', 'hardstyle remix', 'rawstyle'],
+  hardcore: ['hardcore techno', 'hardcore remix'],
+  rap: ['rap', 'рэп', 'rap remix'],
+  techno: ['techno', 'melodic techno', 'techno remix'],
+  trance: ['trance', 'vocal trance'],
+  house: ['deep house', 'tech house', 'house music'],
+  dubstep: ['dubstep', 'dubstep remix', 'brostep'],
+  dnb: ['drum and bass', 'dnb', 'liquid drum and bass'],
+  electronic: ['electronic music', 'edm', 'electro house'],
+  rock: ['rock hits', 'rock', 'alternative rock'],
+  jazz: ['jazz', 'smooth jazz'],
+  lofi: ['lofi', 'lofi beats', 'lo-fi hip hop'],
+  classical: ['classical music', 'classical piano'],
+  chill: ['chill music', 'chillout', 'relax music'],
+  workout: ['workout music', 'gym music'],
+};
+const waveRelatedCache = new Map();
+
+function getCurrentUser() {
+  return null;
+}
+
+async function deezerRelatedArtists(name) {
+  const key = String(name || '').trim().toLowerCase();
+  if (!key) return [];
+  const hit = waveRelatedCache.get(key);
+  if (hit && Date.now() - hit.at < 24 * 60 * 60 * 1000) return hit.names;
+  let names = [];
+  try {
+    const s = await fetchJson('https://api.deezer.com/search/artist?q=' + encodeURIComponent(name) + '&limit=1', 8000);
+    const art = s && Array.isArray(s.data) && s.data[0] ? s.data[0] : null;
+    if (art && art.id) {
+      const rel = await fetchJson('https://api.deezer.com/artist/' + encodeURIComponent(art.id) + '/related?limit=8', 8000);
+      names = ((rel && rel.data) || [])
+        .map((x) => String((x && x.name) || '').trim())
+        .filter((n) => n.length >= 2 && n.length <= 48);
+    }
+  } catch {}
+  waveRelatedCache.set(key, { at: Date.now(), names });
+  if (waveRelatedCache.size > 500) waveRelatedCache.clear();
+  return names;
+}
+
 function shuffleArray(arr) {
   const out = arr.slice();
   for (let i = out.length - 1; i > 0; i--) {
@@ -954,14 +1003,14 @@ async function buildWave(rawQuery, opts = {}) {
   const plus = Boolean(opts && opts.plus);
   const query = String(rawQuery || '').trim();
   const seedArtists = Array.isArray(opts.artists) ? opts.artists.map((s) => String(s || '').trim()).filter(Boolean).slice(0, 5) : [];
-  const seedTags = Array.isArray(opts.tags) ? opts.tags.map((s) => String(s || '').trim()).filter(Boolean).slice(0, 4) : [];
+  const seedTags = Array.isArray(opts.tags) ? opts.tags.map((s) => String(s || '').trim().toLowerCase()).filter((t) => WAVE_TAG_QUERIES[t]).slice(0, 4) : [];
+  const banArtists = Array.isArray(opts.banArtists) ? opts.banArtists.map((s) => String(s || '').trim()).filter(Boolean).slice(0, 8) : [];
+  const heard = new Set(Array.isArray(opts.heard) ? opts.heard.map((s) => String(s || '').trim()).filter(Boolean) : []);
   let queries = [];
   let picked = 'auto';
   if (query) {
     queries = [query];
   } else if (seedArtists.length || seedTags.length) {
-    // Personal wave: seed by the user's own listening history (artists) + detected genres.
-    queries = [...seedArtists, ...seedTags].slice(0, 7);
     picked = 'taste';
   } else {
     const user = getCurrentUser();
@@ -991,29 +1040,99 @@ async function buildWave(rawQuery, opts = {}) {
     }
     queries = shuffleArray([...new Set(queries)]).slice(0, 3);
   }
-  const rawPool = [];
   if (picked === 'taste') {
+    // Personal wave: what the user actually listened to -> similar artists + matching vibe tags.
+    const nrm = (s) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    const seedKeys = [...new Set(seedArtists.map(nrm).filter(Boolean))];
+    const seedPairs = seedKeys.map((k) => [k, searchNorm(latinToCyr(k))]);
+    const banKeys = [...new Set(banArtists.map(nrm).filter((b) => b.length >= 3))];
+    const banPairs = banKeys.map((b) => [b, searchNorm(latinToCyr(b))]);
+    const relLists = await Promise.all(seedArtists.slice(0, 2).map((a) => deezerRelatedArtists(a)));
+    const relatedPicked = [];
+    for (const names of relLists) {
+      for (const n of names) {
+        const k = nrm(n);
+        if (!k) continue;
+        if (seedPairs.some(([sk]) => k === sk || k.includes(sk) || sk.includes(k))) continue;
+        if (banPairs.some(([b]) => k === b || k.includes(b) || b.includes(k))) continue;
+        if (relatedPicked.some((x) => nrm(x) === k)) continue;
+        relatedPicked.push(n);
+        if (relatedPicked.length >= 4) break;
+      }
+      if (relatedPicked.length >= 4) break;
+    }
+    const tagQueries = [];
+    seedTags.forEach((tag, ti) => {
+      const phrases = WAVE_TAG_QUERIES[tag] || [];
+      if (!phrases.length) return;
+      tagQueries.push(phrases[0]);
+      if (ti === 0 && seedTags.length === 1 && phrases[1]) tagQueries.push(phrases[1]);
+    });
+    const plan = [
+      ...seedArtists.slice(0, 4).map((q) => ({ q, kind: 'artist' })),
+      ...relatedPicked.map((q) => ({ q, kind: 'related' })),
+      ...tagQueries.slice(0, 4).map((q) => ({ q, kind: 'tag' })),
+    ].slice(0, 10);
+    const settled = await Promise.allSettled(plan.map((x) => handleSearch(x.q, { plus })));
     const scored = new Map();
-    const results = await Promise.allSettled(queries.map((q) => handleSearch(q, { plus })));
-    results.forEach((r, qi) => {
+    settled.forEach((r, qi) => {
       if (r.status !== 'fulfilled') return;
-      const q = queries[qi];
+      const item = plan[qi];
       const list = Array.isArray(r.value && r.value.tracks) ? r.value.tracks : [];
-      const ql = q.toLowerCase();
-      list.slice(0, 22).forEach((tr, i) => {
+      const qn = searchNorm(item.q);
+      const qc = searchNorm(latinToCyr(qn));
+      const words = qn.split(' ').filter((w) => w.length >= 3);
+      list.slice(0, 24).forEach((tr, i) => {
         if (!tr || !tr.id) return;
-        let s = Math.max(1, 16 - i);
-        const hay = (String(tr.artist || '') + ' ' + String(tr.title || '') + ' ' + String(tr.album || '')).toLowerCase();
-        if (hay.includes(ql)) s += 10;
-        else s *= 0.35;
+        const artistN = searchNorm(tr.artist);
+        const artistC = searchNorm(latinToCyr(artistN));
+        const hay = searchNorm(String(tr.artist || '') + ' ' + String(tr.title || '') + ' ' + String(tr.album || ''));
+        const hayC = searchNorm(latinToCyr(hay));
+        if (banPairs.some(([b, bc]) => artistN === b || artistN.includes(b) || hay.includes(b) || artistC === bc || artistC.includes(bc) || hayC.includes(bc))) return;
+        const base = Math.max(1, 18 - i);
+        let s;
+        const hit = (n1, c1, h1, hc1) => (n1 && (artistN === n1 || artistN.includes(n1) || hay.includes(n1) || artistC === c1 || artistC.includes(c1) || hayC.includes(c1)));
+        if (item.kind === 'artist') {
+          s = hit(qn, qc) ? base * 2 + 8 : base * 0.25;
+        } else if (item.kind === 'related') {
+          s = hit(qn, qc) ? base * 1.3 + 4 : base * 0.25;
+        } else {
+          const hits = words.filter((w) => hay.includes(w) || hayC.includes(searchNorm(latinToCyr(w)))).length;
+          s = hits ? base * (0.8 + 0.35 * hits) : base * 0.3;
+        }
+        if (item.kind !== 'artist' && seedPairs.length) {
+          let sBoost = 0;
+          for (const [sk, sc] of seedPairs) {
+            if (artistN === sk || artistN.includes(sk) || hay.includes(sk) || artistC === sc || artistC.includes(sc) || hayC.includes(sc)) { sBoost = 6; break; }
+          }
+          s += sBoost;
+        }
+        if (heard.has(tr.id)) s *= 0.4;
         const cur = scored.get(tr.id) || { t: tr, s: 0 };
         cur.s += s;
         scored.set(tr.id, cur);
       });
     });
     const ordered = [...scored.values()].sort((a, b) => b.s - a.s).map((x) => x.t);
-    return { query, queries, mood: 'taste', seeds: { artists: seedArtists, tags: seedTags }, tracks: dedupeTracks(ordered).slice(0, plus ? 60 : 36) };
+    const limit = plus ? 60 : 36;
+    const out = [];
+    const rest = [];
+    const perArtist = new Map();
+    for (const t of ordered) {
+      const ak = searchNorm(t.artist);
+      const n = perArtist.get(ak) || 0;
+      if (out.length < limit && n < 3) { out.push(t); perArtist.set(ak, n + 1); } else rest.push(t);
+    }
+    for (const t of rest) { if (out.length >= limit) break; out.push(t); }
+    return {
+      query,
+      queries: plan.map((x) => x.q),
+      mood: 'taste',
+      seeds: { artists: seedArtists, tags: seedTags, related: relatedPicked },
+      tracks: dedupeTracks(out).slice(0, limit),
+    };
   }
+  const rawPool = [];
   for (const q of queries) {
     try {
       const res = await handleSearch(q, { plus });
@@ -1432,9 +1551,12 @@ async function handleMobileApi(req, res, u) {
     }
     if (req.method === 'GET' && p === '/m/api/wave') {
       const plus = await mobileTokenPlus(u.searchParams.get('token') || '');
-      const artists = String(u.searchParams.get('artists') || '').split('|').map((s) => s.trim()).filter(Boolean).slice(0, 5);
-      const tags = String(u.searchParams.get('tags') || '').split('|').map((s) => s.trim()).filter(Boolean).slice(0, 4);
-      return json(200, await buildWave(u.searchParams.get('query') || '', { plus, artists, tags }));
+      const splitList = (name, len) => String(u.searchParams.get(name) || '').split('|').map((s) => s.trim()).filter(Boolean).slice(0, len);
+      const artists = splitList('artists', 5);
+      const tags = splitList('tags', 4).map((s) => s.toLowerCase());
+      const banArtists = splitList('ban', 8);
+      const heard = splitList('heard', 60);
+      return json(200, await buildWave(u.searchParams.get('query') || '', { plus, artists, tags, banArtists, heard }));
     }
     if (req.method === 'GET' && p === '/m/api/lyrics') {
       return json(
