@@ -1147,6 +1147,370 @@ const AUDIO_EXT = new Set(['.mp3', '.m4a', '.aac', '.flac', '.wav', '.ogg', '.op
 const folderCoverCache = new Map();
 
 
+/* ---- import playlist by link (SoundCloud / Deezer / Apple Music / Spotify / Yandex Music / generic JSON-LD) ---- */
+const importCache = new Map();
+
+function normalizeImportUrl(input) {
+  let s = String(input || '').trim();
+  const m = s.match(/https?:\/\/[^\s<>"']+/i);
+  if (m) s = m[0];
+  s = s.replace(/[),.;]+$/, '');
+  if (!/^https?:\/\//i.test(s)) {
+    if (/^[\w-]+(\.[\w-]+)+(\/|$)/i.test(s)) s = 'https://' + s;
+    else return '';
+  }
+  try {
+    const u = new URL(s);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+    return u.toString();
+  } catch {
+    return '';
+  }
+}
+
+async function importFetchText(url, timeoutMs = 15000) {
+  const ctrl = new AbortController();
+  const tm = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      redirect: 'follow',
+      signal: ctrl.signal,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
+        Accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'ru-RU,ru;q=0.9,en;q=0.8',
+      },
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    return await res.text();
+  } finally {
+    clearTimeout(tm);
+  }
+}
+
+function importTitleFromHtml(html) {
+  const m = html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i) || html.match(/<title[^>]*>([^<]+)<\/title>/i);
+  let s = m ? m[1] : '';
+  try { s = s.replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&#x27;/g, "'"); } catch {}
+  return String(s || '').trim().slice(0, 80);
+}
+
+function importLdBlocks(html) {
+  const out = [];
+  const re = /<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
+  let m;
+  while ((m = re.exec(html))) {
+    try { out.push(JSON.parse(m[1].trim())); } catch {}
+  }
+  return out;
+}
+
+function importLdArtist(by) {
+  if (!by) return '';
+  if (typeof by === 'string') return by;
+  if (Array.isArray(by)) return by.map((x) => (x && (x.name || x)) || '').filter(Boolean).join(', ');
+  if (typeof by === 'object') return String(by.name || '');
+  return '';
+}
+
+function importCollectLdTracks(node, out, depth = 0) {
+  if (!node || depth > 5 || out.length >= 500) return;
+  if (Array.isArray(node)) { for (const x of node) importCollectLdTracks(x, out, depth + 1); return; }
+  if (typeof node !== 'object') return;
+  const type = String(node['@type'] || '');
+  const arr = Array.isArray(node.track) ? node.track : Array.isArray(node.tracks) ? node.tracks : null;
+  if (arr) {
+    for (const it of arr) {
+      if (!it) continue;
+      if (typeof it === 'string') { if (it.trim()) out.push({ title: it.trim(), artist: '' }); continue; }
+      const title = String(it.name || it.title || '').trim();
+      if (!title) continue;
+      out.push({ title, artist: importLdArtist(it.byArtist || it.artist || it.author).trim() });
+    }
+  } else if (/MusicRecording|MusicComposition|MusicTrack|Song|AudioObject/i.test(type) && node.name) {
+    out.push({ title: String(node.name).trim(), artist: importLdArtist(node.byArtist || node.artist).trim() });
+  } else if (Array.isArray(node.itemListElement)) {
+    for (const el of node.itemListElement) {
+      const it = el && (el.item || el);
+      if (!it) continue;
+      if (typeof it === 'string') { if (it.trim()) out.push({ title: it.trim(), artist: '' }); continue; }
+      const t = String(it.name || it.title || '').trim();
+      if (t) out.push({ title: t, artist: importLdArtist(it.byArtist || it.artist).trim() });
+    }
+  }
+  for (const k of ['@graph', 'mainEntity', 'itemListElement', 'hasPart', 'item', 'track', 'tracks']) {
+    if (node[k] && typeof node[k] === 'object') importCollectLdTracks(node[k], out, depth + 1);
+  }
+}
+
+function importDedupeItems(items) {
+  const seen = new Set();
+  const out = [];
+  for (const it of items || []) {
+    const title = String((it && it.title) || '').replace(/\s+/g, ' ').trim().slice(0, 160);
+    if (!title) continue;
+    const artist = String((it && it.artist) || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+    const key = title.toLowerCase() + '|' + artist.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ title, artist });
+    if (out.length >= 400) break;
+  }
+  return out;
+}
+
+async function importFromSoundCloud(url) {
+  const j = await scApiJson('/resolve?url=' + encodeURIComponent(url));
+  if (!j) throw new Error('SoundCloud не отдал данные по ссылке.');
+  const kind = String(j.kind || '');
+  if (kind === 'playlist') {
+    const items = [];
+    for (const t of (j.tracks || [])) {
+      if (!t) continue;
+      const title = String(t.title || '').trim();
+      const artist = String((t.user && t.user.username) || '').trim();
+      if (title) items.push({ title, artist });
+    }
+    return { platform: 'soundcloud', title: String(j.title || 'SoundCloud плейлист'), items };
+  }
+  if (kind === 'track') {
+    return { platform: 'soundcloud', title: String(j.title || 'SoundCloud'), items: [{ title: String(j.title || ''), artist: String((j.user && j.user.username) || '') }] };
+  }
+  if (kind === 'user') throw new Error('Это профиль SoundCloud, а не плейлист. Нужна ссылка на плейлист (soundcloud.com/…/sets/…) или трек.');
+  throw new Error('Не удалось разобрать ссылку SoundCloud.');
+}
+
+async function importFromDeezer(url) {
+  const u = new URL(url);
+  const parts = u.pathname.split('/').filter(Boolean);
+  let type = '';
+  let id = '';
+  for (let i = 0; i < parts.length; i++) {
+    if ((parts[i] === 'playlist' || parts[i] === 'album' || parts[i] === 'track') && /^\d+$/.test(parts[i + 1] || '')) { type = parts[i]; id = parts[i + 1]; break; }
+  }
+  if (!type) throw new Error('Не нашёл плейлист, альбом или трек в ссылке Deezer.');
+  if (type === 'track') {
+    const tr = await fetchJson('https://api.deezer.com/track/' + id);
+    return { platform: 'deezer', title: String(tr.title || 'Deezer'), items: [{ title: String(tr.title || ''), artist: String((tr.artist && tr.artist.name) || '') }] };
+  }
+  if (type === 'album') {
+    const al = await fetchJson('https://api.deezer.com/album/' + id);
+    const items = ((al.tracks && al.tracks.data) || []).map((t) => ({ title: String(t.title || ''), artist: String((t.artist && t.artist.name) || '') }));
+    return { platform: 'deezer', title: String(al.title || 'Deezer альбом'), items };
+  }
+  const pl = await fetchJson('https://api.deezer.com/playlist/' + id);
+  const items = [];
+  let next = 'https://api.deezer.com/playlist/' + id + '/tracks?limit=100';
+  let guard = 0;
+  while (next && guard++ < 8) {
+    const page = await fetchJson(next);
+    for (const t of (page.data || [])) items.push({ title: String(t.title || ''), artist: String((t.artist && t.artist.name) || '') });
+    next = page.next || '';
+  }
+  return { platform: 'deezer', title: String(pl.title || 'Deezer плейлист'), items };
+}
+
+async function importFromApple(url) {
+  const u = new URL(url);
+  const seg = u.pathname.split('/').filter(Boolean);
+  const kind = seg[1] || '';
+  if (kind === 'album' || kind === 'song') {
+    const m = u.pathname.match(/\/(\d+)(?:\/)?$/);
+    if (m) {
+      const j = await fetchJson(`https://itunes.apple.com/lookup?id=${m[1]}&entity=song&limit=200&country=ru`);
+      const results = j.results || [];
+      const songs = results.filter((r) => r.wrapperType === 'track' && r.trackName);
+      if (songs.length) {
+        const col = results.find((r) => r.wrapperType === 'collection');
+        return { platform: 'apple', title: String((col && col.collectionName) || songs[0].collectionName || 'Apple Music'), items: songs.map((s) => ({ title: String(s.trackName || ''), artist: String(s.artistName || '') })) };
+      }
+    }
+  }
+  const html = await importFetchText(url, 15000);
+  const items = [];
+  for (const b of importLdBlocks(html)) importCollectLdTracks(b, items);
+  if (!items.length) {
+    const ssd = html.match(/<script[^>]*id=["']serialized-server-data["'][^>]*>([\s\S]*?)<\/script>/i);
+    if (ssd) {
+      try {
+        const data = JSON.parse(ssd[1]);
+        const walk = (o, d) => {
+          if (!o || d > 14) return;
+          if (Array.isArray(o)) { o.forEach((x) => walk(x, d + 1)); return; }
+          if (typeof o !== 'object') return;
+          if (Array.isArray(o.trackList)) {
+            for (const t of o.trackList) {
+              const nm = String((t && (t.title || t.name)) || '').trim();
+              if (!nm) continue;
+              const sub = String((t && (t.subtitle || (Array.isArray(t.artists) ? t.artists.map((a) => a && a.name).filter(Boolean).join(', ') : ''))) || '').trim();
+              items.push({ title: nm, artist: sub });
+            }
+          }
+          for (const k of Object.keys(o)) walk(o[k], d + 1);
+        };
+        walk(data, 0);
+      } catch {}
+    }
+  }
+  if (!items.length) throw new Error('Не удалось получить треки из ссылки Apple Music.');
+  return { platform: 'apple', title: importTitleFromHtml(html) || 'Apple Music', items };
+}
+
+async function importFromSpotify(url) {
+  const m = String(url).match(/spotify\.com\/(?:intl-[a-z-]+\/)?(playlist|album|track)\/([A-Za-z0-9]+)/i);
+  if (!m) throw new Error('Не нашёл плейлист в ссылке Spotify.');
+  const kind = m[1];
+  const id = m[2];
+  const html = await importFetchText('https://open.spotify.com/embed/' + kind + '/' + id, 15000);
+  const mm = html.match(/<script[^>]*id=["']__NEXT_DATA__["'][^>]*>([\s\S]*?)<\/script>/i);
+  if (mm) {
+    try {
+      const data = JSON.parse(mm[1]);
+      const items = [];
+      let title = '';
+      const visit = (o, depth) => {
+        if (!o || depth > 14) return;
+        if (Array.isArray(o)) { o.forEach((x) => visit(x, depth + 1)); return; }
+        if (typeof o !== 'object') return;
+        if (Array.isArray(o.trackList) && o.trackList.some((t) => t && (t.title || t.name))) {
+          if (!title && o.name) title = String(o.name);
+          for (const t of o.trackList) {
+            const nm = String(t.title || t.name || '').trim();
+            if (!nm) continue;
+            const sub = String(t.subtitle || (Array.isArray(t.artists) ? t.artists.map((a) => (a && a.name) || '').filter(Boolean).join(', ') : '') || '').trim();
+            items.push({ title: nm, artist: sub });
+          }
+          return;
+        }
+        for (const k of Object.keys(o)) visit(o[k], depth + 1);
+      };
+      visit(data, 0);
+      if (items.length) return { platform: 'spotify', title: title || 'Spotify плейлист', items };
+    } catch {}
+  }
+  throw new Error('Не удалось получить треки Spotify — возможно, плейлист закрыт или Spotify недоступен.');
+}
+
+async function importFromYandex(url) {
+  const u = new URL(url);
+  const seg = u.pathname.split('/').filter(Boolean);
+  let owner = '';
+  let kind = '';
+  const iu = seg.indexOf('users');
+  const ip = seg.indexOf('playlists');
+  if (iu >= 0 && ip > iu && seg[iu + 1] && seg[ip + 1]) { owner = seg[iu + 1]; kind = seg[ip + 1]; }
+  const tries = [];
+  if (owner && kind) tries.push('https://music.yandex.ru/handlers/playlist.jsx?owner=' + encodeURIComponent(owner) + '&kinds=' + encodeURIComponent(kind));
+  const htmlToLd = async (pageUrl) => {
+    try {
+      const html = await importFetchText(pageUrl, 12000);
+      const items = [];
+      for (const b of importLdBlocks(html)) importCollectLdTracks(b, items);
+      if (items.length) return { items, title: importTitleFromHtml(html) || 'Яндекс Музыка' };
+    } catch {}
+    return null;
+  };
+  for (const api of tries) {
+    try {
+      const j = await fetchJson(api, 12000);
+      const pl = j && (j.playlist || j);
+      const title = String((pl && pl.title) || 'Яндекс Музыка');
+      const tracks = (pl && Array.isArray(pl.tracks)) ? pl.tracks : [];
+      const items = [];
+      for (const t of tracks) {
+        const tr = t && t.track ? t.track : t;
+        if (!tr || !tr.title) continue;
+        const artist = Array.isArray(tr.artists) ? tr.artists.map((a) => a && a.name).filter(Boolean).join(', ') : '';
+        items.push({ title: String(tr.title), artist });
+      }
+      if (items.length) return { platform: 'yandex', title, items };
+    } catch {}
+  }
+  const ld = await htmlToLd(url);
+  if (ld) return { platform: 'yandex', title: ld.title, items: ld.items };
+  throw new Error('Яндекс Музыка не отдала плейлист по этой ссылке (нужен публичный плейлист или доступ не заблокирован).');
+}
+
+async function importFromGeneric(url) {
+  const html = await importFetchText(url, 15000);
+  const items = [];
+  for (const b of importLdBlocks(html)) importCollectLdTracks(b, items);
+  if (!items.length) throw new Error('Не удалось найти список треков по ссылке. Поддерживаются SoundCloud, Deezer, Apple Music, Spotify, Яндекс Музыка и страницы с разметкой MusicPlaylist (JSON-LD).');
+  return { platform: 'web', title: importTitleFromHtml(html) || 'Импорт по ссылке', items };
+}
+
+async function importResolveLink(url) {
+  const host = new URL(url).hostname.replace(/^www\./, '').toLowerCase();
+  if (/(^|\.)soundcloud\.com$/.test(host)) return importFromSoundCloud(url);
+  if (/(^|\.)deezer\.com$/.test(host)) return importFromDeezer(url);
+  if (/(^|\.)music\.apple\.com$/.test(host) || /(^|\.)itunes\.apple\.com$/.test(host)) return importFromApple(url);
+  if (/(^|\.)spotify\.com$/.test(host)) return importFromSpotify(url);
+  if (/(^|\.)music\.yandex\.(ru|com|by|kz|uz)$/.test(host)) return importFromYandex(url);
+  return importFromGeneric(url);
+}
+
+async function importMatchItems(items) {
+  const out = new Array(items.length).fill(null);
+  let idx = 0;
+  const work = async () => {
+    while (idx < items.length) {
+      const i = idx++;
+      const it = items[i];
+      const title = String((it && it.title) || '').trim();
+      const artist = String((it && it.artist) || '').trim();
+      if (!title) continue;
+      const q = (artist ? artist + ' ' : '') + title;
+      try {
+        const res = await handleSearch(q.slice(0, 120), { plus: false });
+        const list = (res && Array.isArray(res.tracks)) ? res.tracks : [];
+        let best = null;
+        let bestScore = -1;
+        for (const tr of list.slice(0, 8)) {
+          const s = searchRelevance(title, tr) + (artist ? searchRelevance(artist, tr) * 0.6 : 0);
+          if (s > bestScore) { bestScore = s; best = tr; }
+        }
+        if (best && bestScore >= 4) out[i] = best;
+      } catch {}
+    }
+  };
+  await Promise.all(Array.from({ length: 4 }, () => work()));
+  const seen = new Set();
+  const tracks = [];
+  for (const t of out) {
+    if (!t || !t.id || seen.has(t.id)) continue;
+    seen.add(t.id);
+    tracks.push(t);
+  }
+  return tracks;
+}
+
+async function importPlaylistByUrl(rawUrl, offset = 0, limit = 25) {
+  const clean = normalizeImportUrl(rawUrl);
+  if (!clean) return { ok: false, error: 'Некорректная ссылка. Вставь ссылку на плейлист.' };
+  const key = clean.toLowerCase();
+  let cached = importCache.get(key);
+  if (!cached || Date.now() - cached.at > 10 * 60 * 1000) {
+    try {
+      const data = await importResolveLink(clean);
+      const items = importDedupeItems(data.items || []);
+      if (!items.length) return { ok: false, error: 'В плейлисте не нашлось треков.' };
+      cached = { at: Date.now(), data: { platform: data.platform || '', title: data.title || 'Импорт', items } };
+      importCache.set(key, cached);
+      if (importCache.size > 40) importCache.clear();
+    } catch (e) {
+      const msg = String((e && e.message) || e || 'Не удалось импортировать');
+      return { ok: false, error: /HTTP 403/.test(msg) ? 'Сервис закрыл доступ к плейлисту (403). Попробуй публичную ссылку.' : msg };
+    }
+  }
+  const { platform, title, items } = cached.data;
+  const off = Math.max(0, Math.min(items.length, Math.floor(Number(offset) || 0)));
+  const lim = Math.max(1, Math.min(30, Math.floor(Number(limit) || 25)));
+  const batch = items.slice(off, off + lim);
+  const tracks = await importMatchItems(batch);
+  const next = off + batch.length;
+  return { ok: true, platform, title, total: items.length, offset: off, next, matched: tracks.length, tracks };
+}
+
 /* -- lyrics -- */
 const lyricsCache = new Map();
 async function searchLyrics(payload) {
@@ -1557,6 +1921,14 @@ async function handleMobileApi(req, res, u) {
       const banArtists = splitList('ban', 8);
       const heard = splitList('heard', 60);
       return json(200, await buildWave(u.searchParams.get('query') || '', { plus, artists, tags, banArtists, heard }));
+    }
+    if ((req.method === 'POST' || req.method === 'GET') && p === '/m/api/import/playlist') {
+      let body = {};
+      if (req.method === 'POST') { try { body = await readJsonBody(req); } catch { body = {}; } }
+      const urlIn = String((body && body.url) || u.searchParams.get('url') || '');
+      const off = Number((body && body.offset != null) ? body.offset : (u.searchParams.get('offset') || 0)) || 0;
+      const lim = Number((body && body.limit != null) ? body.limit : (u.searchParams.get('limit') || 25)) || 25;
+      return json(200, await importPlaylistByUrl(urlIn, off, lim));
     }
     if (req.method === 'GET' && p === '/m/api/lyrics') {
       return json(

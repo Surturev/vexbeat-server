@@ -2036,6 +2036,68 @@
     saveLib();
     return p;
   }
+  function openImportModal() {
+    state.importBusy = false;
+    openModal(`<h3 class="modal-title">Импорт по ссылке</h3>
+      <p class="imp-lead">Вставь ссылку на свой плейлист или «Мне нравится» с другой платформы — VexBeat найдёт эти треки и создаст из них плейлист.</p>
+      <input id="impUrl" class="imp-input" type="url" inputmode="url" placeholder="https://..." autocomplete="off" autocapitalize="off" spellcheck="false" />
+      <div class="imp-platforms"><span class="imp-chip">SoundCloud</span><span class="imp-chip">Deezer</span><span class="imp-chip">Apple Music</span><span class="imp-chip">Spotify</span><span class="imp-chip">Яндекс Музыка</span></div>
+      <div id="impStatus" class="imp-status"></div>
+      <button class="btn btn-primary btn-block" data-action="import-run" style="margin-top:10px">Импортировать</button>
+      <button class="btn btn-ghost btn-block modal-close" data-action="close-modal">Закрыть</button>`);
+  }
+  function setImportStatus(text, isErr) {
+    const el = $('#impStatus');
+    if (!el) return;
+    el.textContent = text || '';
+    el.classList.toggle('err', Boolean(isErr));
+  }
+  async function importFromLink() {
+    if (state.importBusy) return;
+    const inp = $('#impUrl');
+    const url = inp ? String(inp.value || '').trim() : '';
+    if (!url) { setImportStatus('Вставь ссылку на плейлист', true); return; }
+    state.importBusy = true;
+    const btn = document.querySelector('[data-action="import-run"]');
+    if (btn) btn.disabled = true;
+    setImportStatus('Загружаю плейлист…', false);
+    const collected = [];
+    const seen = new Set();
+    let meta = null;
+    let offset = 0;
+    let total = 0;
+    try {
+      for (let step = 0; step < 30; step++) {
+        const res = await apiPost('/m/api/import/playlist', { url, offset, limit: 25 });
+        if (!res || !res.ok) throw new Error((res && res.error) || 'Не удалось импортировать плейлист');
+        if (!meta) { meta = res; total = res.total || 0; }
+        for (const t of res.tracks || []) {
+          if (t && t.id && !seen.has(t.id)) { seen.add(t.id); collected.push(t); }
+        }
+        offset = res.next || (offset + 25);
+        setImportStatus(`Ищу треки: ${Math.min(offset, total)} из ${total} · найдено ${collected.length}`, false);
+        if (offset >= total) break;
+      }
+      if (!collected.length) throw new Error('Не нашлось ни одного совпадения');
+      const name = (meta && meta.title) ? String(meta.title).slice(0, 60) : 'Импорт по ссылке';
+      const p = createPlaylist(name);
+      if (!p) throw new Error('Не удалось создать плейлист');
+      p.tracks = collected;
+      saveLib();
+      closeModal();
+      state.tab = 'library';
+      state.playlistId = p.id;
+      state.mediaSub = '';
+      state.filterOpen = false;
+      render();
+      resetScroll();
+      toast(`Импортировано ${collected.length} из ${total || collected.length}`);
+    } catch (e) {
+      setImportStatus(String((e && e.message) || e || 'Не удалось импортировать плейлист'), true);
+    }
+    state.importBusy = false;
+    if (btn) btn.disabled = false;
+  }
   async function loadLyrics() {
     const t = state.current;
     if (!t) return;
@@ -2621,10 +2683,10 @@
         await startWave(false);
         return;
       case 'import-music':
-        state.tab = 'search';
-        render();
-        setTimeout(() => { const i = $('#searchInput'); if (i) i.focus(); }, 60);
-        toast('Найди трек в поиске и добавь его в плейлист');
+        openImportModal();
+        return;
+      case 'import-run':
+        await importFromLink();
         return;
       case 'play': {
         const list = listByName(el.dataset.list || '');
