@@ -1,11 +1,11 @@
-﻿'use strict';
+'use strict';
 
 const crypto = require('crypto');
 const { Pool } = require('pg');
 
 const CLOUD_DB_URL = process.env.VEXBEAT_CLOUD_DB_URL || process.env.DATABASE_URL || '';
 if (!CLOUD_DB_URL) {
-  console.warn('[VexBeat] VEXBEAT_CLOUD_DB_URL is not set вЂ” cloud features disabled');
+  console.warn('[VexBeat] VEXBEAT_CLOUD_DB_URL is not set — cloud features disabled');
 }
 
 let pool = null;
@@ -325,6 +325,7 @@ async function health() {
 }
 
 module.exports = {
+  dbUrl: CLOUD_DB_URL,
   register, login, loginWithGoogle, findByGoogle, findByEmail, updateUser, getUser, saveUserData, loadUserData, health,
   listUsers, findUserByLogin, adminPublicUser,
 };

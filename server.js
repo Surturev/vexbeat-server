@@ -1,4 +1,4 @@
-﻿'use strict';
+'use strict';
 // VexBeat hosted backend — Node.js (no Electron). Serves the mobile web app + /m/api/*.
 // Deploy to Render/VPS: `node server.js`. Requires DATABASE_URL (or the default cloud DB in cloud.js).
 const path = require('path');
@@ -716,6 +716,46 @@ async function searchAudius(query) {
 
 const searchCache = new Map();
 
+function searchNorm(s) {
+  return String(s || '').toLowerCase().replace(/ё/g, 'е').replace(/[^a-zа-я0-9]+/g, ' ').trim();
+}
+
+function latinToCyr(text) {
+  let s = String(text || '').toLowerCase();
+  const pairs = [
+    ['shch', 'щ'], ['sch', 'щ'], ['yo', 'ё'], ['zh', 'ж'], ['kh', 'х'], ['ts', 'ц'], ['ch', 'ч'], ['sh', 'ш'],
+    ['ya', 'я'], ['yu', 'ю'],
+  ];
+  for (const [l, c] of pairs) s = s.split(l).join(c);
+  const chars = { a: 'а', b: 'б', c: 'к', d: 'д', e: 'е', f: 'ф', g: 'г', h: 'х', i: 'и', j: 'дж', k: 'к', l: 'л', m: 'м', n: 'н', o: 'о', p: 'п', q: 'к', r: 'р', s: 'с', t: 'т', u: 'у', v: 'в', w: 'в', x: 'кс', y: 'и', z: 'з' };
+  return s.replace(/[a-z]/g, (ch) => chars[ch] || ch);
+}
+
+function searchRelevance(query, t) {
+  const q = searchNorm(query);
+  if (!q) return 0;
+  const qc = searchNorm(latinToCyr(q));
+  const title = searchNorm(t.title);
+  const artist = searchNorm(t.artist);
+  const titleC = searchNorm(latinToCyr(title));
+  const artistC = searchNorm(latinToCyr(artist));
+  const hay = artist + ' ' + title;
+  const hayC = artistC + ' ' + titleC;
+  let score = 0;
+  for (const needle of [q, qc]) {
+    if (!needle) continue;
+    if (artist === needle || artistC === needle) score = Math.max(score, 10);
+    if (hay.includes(needle) || hayC.includes(needle)) score = Math.max(score, 7);
+    const toks = needle.split(' ').filter((x) => x.length >= 3);
+    if (toks.length) {
+      let hit = 0;
+      for (const tk of toks) if (hay.includes(tk) || hayC.includes(tk)) hit++;
+      if (hit) score = Math.max(score, 2 + Math.round((4 * hit) / toks.length));
+    }
+  }
+  return score;
+}
+
 async function handleSearch(rawQuery, opts = {}) {
   const plus = Boolean(opts && opts.plus);
   const query = String(rawQuery || '').trim().slice(0, 120);
@@ -723,7 +763,7 @@ async function handleSearch(rawQuery, opts = {}) {
   const key = query.toLowerCase() + (plus ? '|plus' : '');
   const cached = searchCache.get(key);
   if (cached && Date.now() - cached.at < 5 * 60 * 1000) return cached.value;
-  const [jRes, aRes, zRes, auRes, scRes] = await Promise.allSettled([searchJamendo(query), searchArchive(query), searchZade(query), searchAudius(query), searchSoundCloud(query)]);
+  const [jRes, aRes, zRes, auRes, scRes] = await Promise.allSettled([searchJamendo(query), searchArchive(query), searchZade(query), searchAudius(query), searchSoundCloud(query, 40)]);
   const jamendo = jRes.status === 'fulfilled' ? jRes.value : [];
   const archive = aRes.status === 'fulfilled' ? aRes.value : [];
   const zade = zRes.status === 'fulfilled' ? zRes.value : [];
@@ -749,7 +789,11 @@ async function handleSearch(rawQuery, opts = {}) {
       uncensored = found.filter(Boolean);
     } catch {}
   }
-  const tracks = dedupeTracks([...soundcloud, ...uncensored, ...zade, ...jamendo, ...archive, ...audius]).filter((t) => t && !t.preview);
+  const mergedTracks = dedupeTracks([...soundcloud, ...uncensored, ...zade, ...jamendo, ...archive, ...audius]).filter((t) => t && !t.preview);
+  const scored = mergedTracks.map((t, i) => ({ t, i, s: searchRelevance(query, t) }));
+  scored.sort((a, b) => (b.s - a.s) || (a.i - b.i));
+  const relevant = scored.filter((x) => x.s > 0).map((x) => x.t);
+  const tracks = relevant.length >= 5 ? relevant : scored.map((x) => x.t);
   const value = {
     query,
     tracks,
@@ -949,7 +993,7 @@ async function buildWave(rawQuery, opts = {}) {
     } catch {}
   }
   const pool = shuffleArray(dedupeTracks(rawPool));
-  return { query, queries, mood: picked, tracks: pool.slice(0, 36) };
+  return { query, queries, mood: picked, tracks: pool.slice(0, plus ? 60 : 36) };
 }
 
 const AUDIO_EXT = new Set(['.mp3', '.m4a', '.aac', '.flac', '.wav', '.ogg', '.opus']);
@@ -1137,10 +1181,57 @@ async function completeGoogleLogin({ idToken, code, redirectUri, codeVerifier })
 
 
 /* ---- http server ---- */
+// Signed stateless mobile tokens (survive server restarts/redeploys).
+// Secret is stable: env VEXBEAT_TOKEN_SECRET -> cloud DB URL -> local fallback.
+const MOBILE_TOKEN_SECRET = (() => {
+  if (process.env.VEXBEAT_TOKEN_SECRET) return process.env.VEXBEAT_TOKEN_SECRET;
+  if (process.env.VEXBEAT_CLOUD_DB_URL) return process.env.VEXBEAT_CLOUD_DB_URL;
+  if (process.env.DATABASE_URL) return process.env.DATABASE_URL;
+  try { const c = require('./cloud'); if (c && c.dbUrl) return c.dbUrl; } catch {}
+  return 'vexbeat-mobile-token-secret-v1';
+})();
+const MOBILE_TOKEN_TTL_MS = 365 * 24 * 60 * 60 * 1000;
 function readSessionFile() { try { return JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'mobile-sessions.json'), 'utf8')) || {}; } catch { return {}; } }
 function saveMobileSessionsFile() { try { const o = {}; for (const [t, r] of mobileSessions) o[t] = typeof r === 'string' ? r : r.uid; fs.writeFileSync(path.join(DATA_DIR, 'mobile-sessions.json'), JSON.stringify(o), 'utf8'); } catch {} }
-function newMobileToken(userId) { const t = crypto.randomBytes(24).toString('hex'); mobileSessions.set(t, { uid: userId, at: Date.now() }); saveMobileSessionsFile(); return t; }
-function mobileSessionUser(token) { const r = mobileSessions.get(String(token || '')); return r ? (typeof r === 'string' ? r : r.uid) : null; }
+function loadLegacySessions() {
+  try {
+    const o = readSessionFile();
+    for (const [tok, uid] of Object.entries(o)) if (tok && uid) mobileSessions.set(tok, { uid: String(uid), at: 0 });
+  } catch {}
+}
+loadLegacySessions();
+function mobileB64(buf) { return Buffer.from(buf).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); }
+function mobileTokenSig(payload) { return mobileB64(crypto.createHmac('sha256', MOBILE_TOKEN_SECRET).update(payload).digest()); }
+function newMobileToken(userId) {
+  const payload = mobileB64(JSON.stringify({ u: String(userId), t: Date.now() }));
+  return 'm2.' + payload + '.' + mobileTokenSig(payload);
+}
+function verifyMobileToken(token) {
+  const s = String(token || '');
+  if (!s.startsWith('m2.')) return null;
+  const parts = s.split('.');
+  if (parts.length !== 3) return null;
+  const expect = mobileTokenSig(parts[1]);
+  const got = parts[2];
+  if (got.length !== expect.length) return null;
+  let sigOk = false;
+  try { sigOk = crypto.timingSafeEqual(Buffer.from(got), Buffer.from(expect)); } catch { sigOk = false; }
+  if (!sigOk) return null;
+  try {
+    const data = JSON.parse(Buffer.from(parts[1].replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8'));
+    if (!data || !data.u) return null;
+    if (data.t && Date.now() - Number(data.t) > MOBILE_TOKEN_TTL_MS) return null;
+    return String(data.u);
+  } catch { return null; }
+}
+function mobileSessionUser(token) {
+  const s = String(token || '');
+  if (!s) return null;
+  const v = verifyMobileToken(s);
+  if (v) return v;
+  const r = mobileSessions.get(s);
+  return r ? (typeof r === 'string' ? r : r.uid) : null;
+}
 function lanAddress() { return ''; }
 function mobileUrl() { return ''; }
 
@@ -1317,7 +1408,7 @@ async function handleMobileApi(req, res, u) {
       const user = await cloud.getUser(uid);
       if (!user) return json(200, { ok: false, error: 'Аккаунт не найден.' });
       if (user.banned) return json(200, { ok: false, error: 'Аккаунт заблокирован администратором.' });
-      return json(200, { ok: true, user: cloud.adminPublicUser(user) });
+      return json(200, { ok: true, user: cloud.adminPublicUser(user), token: newMobileToken(user.id) });
     }
     if (p === '/m/api/sync') {
       const uid = mobileSessionUser(u.searchParams.get('token'));
