@@ -1136,6 +1136,28 @@ const GOOGLE_AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
 const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const GOOGLE_ISSUERS = ['https://accounts.google.com', 'accounts.google.com'];
 const googleStates = new Map();
+let googleCloudConfig = {};
+let googleCloudConfigAt = 0;
+let googleCloudConfigLoading = null;
+
+function loadGoogleCloudConfig(force) {
+  if (!cloud) return Promise.resolve(googleCloudConfig);
+  if (!force && googleCloudConfigLoading) return googleCloudConfigLoading;
+  if (!force && Date.now() - googleCloudConfigAt < 5 * 60 * 1000) return Promise.resolve(googleCloudConfig);
+  googleCloudConfigLoading = (async () => {
+    try {
+      const v = await cloud.getAppSetting('google_oauth');
+      googleCloudConfig = (v && typeof v === 'object') ? v : {};
+      googleCloudConfigAt = Date.now();
+    } catch {
+      googleCloudConfigAt = Date.now() - 4 * 60 * 1000;
+    } finally {
+      googleCloudConfigLoading = null;
+    }
+    return googleCloudConfig;
+  })();
+  return googleCloudConfigLoading;
+}
 
 function googleClientConfig() {
   let raw = null;
@@ -1151,11 +1173,12 @@ function googleClientConfig() {
       raw = {};
     }
   }
-  const clientId = String(process.env.VEXBEAT_GOOGLE_CLIENT_ID || raw.clientId || raw.installed?.client_id || raw.web?.client_id || '').trim();
-  const clientSecret = String(process.env.VEXBEAT_GOOGLE_CLIENT_SECRET || raw.clientSecret || raw.installed?.client_secret || raw.web?.client_secret || '').trim();
-  const desktop = String(process.env.VEXBEAT_GOOGLE_DESKTOP_REDIRECT || raw.desktop || raw.desktopRedirect || '').trim();
-  const android = String(process.env.VEXBEAT_GOOGLE_ANDROID_REDIRECT || raw.android || raw.androidRedirect || '').trim();
-  const mobile = String(process.env.VEXBEAT_GOOGLE_MOBILE_REDIRECT || raw.mobile || raw.mobileRedirect || '').trim();
+  const cloudCfg = googleCloudConfig || {};
+  const clientId = String(process.env.VEXBEAT_GOOGLE_CLIENT_ID || raw.clientId || cloudCfg.clientId || raw.installed?.client_id || raw.web?.client_id || '').trim();
+  const clientSecret = String(process.env.VEXBEAT_GOOGLE_CLIENT_SECRET || raw.clientSecret || cloudCfg.clientSecret || raw.installed?.client_secret || raw.web?.client_secret || '').trim();
+  const desktop = String(process.env.VEXBEAT_GOOGLE_DESKTOP_REDIRECT || raw.desktop || raw.desktopRedirect || cloudCfg.desktop || cloudCfg.desktopRedirect || '').trim();
+  const android = String(process.env.VEXBEAT_GOOGLE_ANDROID_REDIRECT || raw.android || raw.androidRedirect || cloudCfg.android || cloudCfg.androidRedirect || '').trim();
+  const mobile = String(process.env.VEXBEAT_GOOGLE_MOBILE_REDIRECT || raw.mobile || raw.mobileRedirect || cloudCfg.mobile || cloudCfg.mobileRedirect || '').trim();
   return { clientId, clientSecret, desktop, android, mobile };
 }
 
@@ -1382,6 +1405,9 @@ async function handleMobileApi(req, res, u) {
   };
   const p = u.pathname;
   try {
+    if ((p === '/m/api/info' || p.startsWith('/m/api/google/')) && Date.now() - googleCloudConfigAt > 60 * 1000) {
+      try { await loadGoogleCloudConfig(false); } catch {}
+    }
     if (req.method === 'GET' && p === '/m/api/info') {
       return json(200, {
         ok: true,
@@ -1607,4 +1633,11 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('Not found');
   } catch (e) { try { res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('Server error'); } catch {} }
 });
-server.listen(PORT, '0.0.0.0', () => console.log('[VexBeat server] http://0.0.0.0:' + PORT + ' cloud=' + Boolean(cloud)));
+(async () => {
+  try { await loadGoogleCloudConfig(true); } catch {}
+  try {
+    const t = setInterval(() => { loadGoogleCloudConfig(true).catch(() => {}); }, 5 * 60 * 1000);
+    if (t && typeof t.unref === 'function') t.unref();
+  } catch {}
+  server.listen(PORT, '0.0.0.0', () => console.log('[VexBeat server] http://0.0.0.0:' + PORT + ' cloud=' + Boolean(cloud) + ' google=' + googleEnabled()));
+})();

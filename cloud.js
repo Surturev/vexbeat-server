@@ -67,6 +67,13 @@ async function ensureSchema() {
           updated_at BIGINT NOT NULL
         )
       `);
+      await query(`
+        CREATE TABLE IF NOT EXISTS app_settings (
+          key TEXT PRIMARY KEY,
+          value JSONB NOT NULL,
+          updated_at BIGINT NOT NULL
+        )
+      `);
     })().catch((e) => {
       schemaPromise = null;
       throw e;
@@ -324,8 +331,24 @@ async function health() {
   }
 }
 
+async function getAppSetting(key) {
+  await ensureSchema();
+  const r = await query('SELECT value FROM app_settings WHERE key = $1', [String(key)]);
+  return r.rows[0] ? r.rows[0].value : null;
+}
+
+async function setAppSetting(key, value) {
+  await ensureSchema();
+  await query(
+    'INSERT INTO app_settings (key, value, updated_at) VALUES ($1, $2::jsonb, $3) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at',
+    [String(key), JSON.stringify(value == null ? null : value), Date.now()]
+  );
+  return true;
+}
+
 module.exports = {
   dbUrl: CLOUD_DB_URL,
   register, login, loginWithGoogle, findByGoogle, findByEmail, updateUser, getUser, saveUserData, loadUserData, health,
   listUsers, findUserByLogin, adminPublicUser,
+  getAppSetting, setAppSetting,
 };
