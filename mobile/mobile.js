@@ -694,21 +694,49 @@
       <span class="artist-art ${a.cover ? 'has-cover' : ''}">${a.cover ? `<img src="${esc(a.cover)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : ''}<span class="cover-fallback">${esc(a.name.charAt(0).toUpperCase())}</span></span>
       <span class="artist-name">${esc(a.name)}</span></button>`).join('')}</div>`;
   }
+  function greetingNow() {
+    const h = new Date().getHours();
+    if (h >= 5 && h < 12) return 'Доброе утро';
+    if (h >= 12 && h < 18) return 'Добрый день';
+    if (h >= 18 && h < 23) return 'Добрый вечер';
+    return 'Доброй ночи';
+  }
+  function hShelfHtml(list, listName) {
+    return `<div class="h-scroll">${list.map((t, i) => `<button class="hcard" data-action="play" data-list="${esc(listName)}" data-idx="${i}">
+      <span class="hcard-art">${coverHtml(t)}</span>
+      <span class="hcard-title">${esc(t.title)}</span>
+      <span class="hcard-sub">${esc(t.artist)}</span>
+    </button>`).join('')}</div>`;
+  }
   function libraryAllHtml() {
     const lib = state.library;
     const all = allLibraryTracks();
     const first = lib.liked.find((t) => t && t.cover) || all.find((t) => t && t.cover);
+    const who = state.user && state.user.name ? String(state.user.name).split(' ')[0] : '';
+    const recentSorted = sortedTracks(lib.recent);
     return `
-      <button class="quick-row" data-action="play-list" data-list="libtracks"><span class="qr-ico">${ICON.play}</span><span class="qr-txt">Слушать всё</span><span class="muted">${all.length}</span>${chevSvg()}</button>
-      <button class="quick-row" data-action="open-media-sub" data-sub="playlists"><span class="qr-txt">Плейлисты</span><span class="muted">${lib.playlists.length}</span>${chevSvg()}</button>
-      <button class="quick-row" data-action="import-music"><span class="qr-ico">${ICON2.download}</span><span class="qr-txt">Импорт</span>${chevSvg()}</button>
-      <button class="like-tile" data-action="open-media-sub" data-sub="liked">
+      <div class="ym-greet">
+        <h1 class="ym-hello">${greetingNow()}</h1>
+        <p class="ym-sub">${who ? esc(who) + ', что' : 'Что'} послушаем?</p>
+      </div>
+      <button class="ym-wave" data-action="start-wave">
+        <span class="ym-wave-ico">${ICON.wave}</span>
+        <span class="ym-wave-copy"><b>Моя волна</b><span>Персональный поток по твоим прослушиваниям</span></span>
+        <span class="ym-wave-play">${ICON.play}</span>
+      </button>
+      <button class="like-tile ym-liked" data-action="open-media-sub" data-sub="liked">
         <span class="like-art ${first ? 'has-cover' : ''}">${first ? `<img src="${esc(first.cover)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : ''}<span class="cover-fallback">♥</span></span>
         <span class="like-txt"><b>Мне нравится</b><span>${lib.liked.length ? trackCountLabel(lib.liked.length) : 'Пока пусто — жми ♥ на треках'}</span></span>
         ${chevSvg()}
       </button>
-      ${lib.recent.length ? `<section class="section"><div class="section-head"><h2 class="section-title">Недавнее</h2><button class="section-link" data-action="open-media-sub" data-sub="recent">Всё</button></div>${tileGridHtml(lib.recent.slice(0, 6), 'recent')}</section>` : ''}
-      ${lib.playlists.length ? `<section class="section"><div class="section-head"><h2 class="section-title">Плейлисты</h2><button class="section-link" data-action="new-playlist">+ Новый</button></div><div class="pl-list">${lib.playlists.map(plCardHtml).join('')}</div></section>` : ''}`;
+      ${all.length ? `<button class="quick-row ym-playall" data-action="play-list" data-list="libtracks"><span class="qr-ico">${ICON.play}</span><span class="qr-txt">Слушать всё</span><span class="muted">${all.length}</span>${chevSvg()}</button>` : ''}
+      ${recentSorted.length ? `<section class="section"><div class="section-head"><h2 class="section-title">Недавнее</h2><button class="section-link" data-action="open-media-sub" data-sub="recent">Всё</button></div>${hShelfHtml(recentSorted.slice(0, 15), 'recent')}</section>` : ''}
+      ${lib.playlists.length ? `<section class="section"><div class="section-head"><h2 class="section-title">Плейлисты</h2><button class="section-link" data-action="new-playlist">+ Новый</button></div><div class="pl-list">${lib.playlists.map(plCardHtml).join('')}</div></section>` : ''}
+      <section class="section">
+        <div class="section-head"><h2 class="section-title">Ещё</h2></div>
+        <button class="quick-row" data-action="open-media-sub" data-sub="playlists"><span class="qr-txt">Плейлисты</span><span class="muted">${lib.playlists.length}</span>${chevSvg()}</button>
+        <button class="quick-row" data-action="import-music"><span class="qr-ico">${ICON2.download}</span><span class="qr-txt">Импорт музыки</span>${chevSvg()}</button>
+      </section>`;
   }
   function renderSubView(title, list, listName, extra) {
     return `
@@ -781,7 +809,7 @@
   }
 
   /* ---------------- Search ---------------- */
-  function renderSearch() {
+  function searchResultsHtml() {
     const res = state.search;
     const tracks = res && Array.isArray(res.tracks) ? res.tracks : [];
     const hist = state.library.searchHistory;
@@ -794,11 +822,6 @@
     }).join('');
     const mixes = MIXES.map((m) => `<button class="pl-card" data-action="start-mix" data-mood="${m.id}"><span class="pl-art"><span class="cover-fallback">${esc(m.title.charAt(0).toUpperCase())}</span></span><span class="pl-copy"><b>${esc(m.title)}</b><span>${esc(m.sub)}</span></span>${chevSvg()}</button>`).join('');
     return `
-      <div class="search-box">
-        ${ICON.search}
-        <input id="searchInput" type="search" inputmode="search" enterkeyhint="search" placeholder="Треки, артисты, альбомы" value="${esc(state.q)}" autocomplete="off" autocapitalize="off" spellcheck="false" />
-        ${state.q ? '<button class="search-clear" data-action="clear-search" aria-label="Очистить">×</button>' : ''}
-      </div>
       ${state.q && state.searchLoading ? '<div class="notice"><span class="spinner"></span> Ищем…</div>' : ''}
       ${state.q && state.searchError && !tracks.length ? `<div class="notice">Не удалось выполнить поиск: ${esc(state.searchError)}</div>` : ''}
       ${state.q && !state.searchLoading && !tracks.length && !state.searchError ? '<div class="empty">Ничего не найдено. Попробуй другой запрос.</div>' : ''}
@@ -814,6 +837,15 @@
           <button class="build-row" data-action="open-wave-settings">${ICON.plus}<span>Что собрать?</span>${chevSvg()}</button>
           <div class="pl-list">${mixes}</div>
         </section>` : ''}`;
+  }
+  function renderSearch() {
+    return `
+      <div class="search-box">
+        ${ICON.search}
+        <input id="searchInput" type="search" inputmode="search" enterkeyhint="search" placeholder="Треки, артисты, альбомы" value="${esc(state.q)}" autocomplete="off" autocapitalize="off" spellcheck="false" />
+        <button class="search-clear" id="searchClear" data-action="clear-search" aria-label="Очистить" style="${state.q ? '' : 'display:none'}">×</button>
+      </div>
+      <div id="searchResults">${searchResultsHtml()}</div>`;
   }
 
   /* ---------------- MMIX (Моя волна) ---------------- */
@@ -1173,6 +1205,16 @@
       topbar.hidden = tab === 'mmix' || tab === 'wave';
       if (!topbar.hidden) topbar.innerHTML = topbarInner(tab);
     }
+    // In-place refresh on the search tab: keeps the input alive so the Android keyboard
+    // doesn't reset its layout (digits -> letters) when results arrive.
+    if (tab === 'search' && main.querySelector('#searchInput') && main.querySelector('#searchResults')) {
+      const r = main.querySelector('#searchResults');
+      if (r) r.innerHTML = searchResultsHtml();
+      const c = main.querySelector('#searchClear');
+      if (c) c.style.display = state.q ? '' : 'none';
+      updateTabs();
+      return;
+    }
     const active = document.activeElement;
     const focusId = active && active.id ? active.id : '';
     const caret = active && active.selectionStart != null ? active.selectionStart : null;
@@ -1184,6 +1226,11 @@
         el.focus();
         try { el.setSelectionRange(caret == null ? el.value.length : caret, caret == null ? el.value.length : caret); } catch {}
       }
+    }
+    if (tab !== 'search') {
+      main.classList.remove('tab-enter');
+      void main.offsetWidth;
+      main.classList.add('tab-enter');
     }
     updateTabs();
     if (tab === 'mmix' || tab === 'wave') { initHeroCanvas(); initMmixSwipe(); }
@@ -1793,6 +1840,10 @@
   async function doSearch(q, addHistory) {
     q = String(q || '').trim();
     state.q = q;
+    {
+      const inp = $('#searchInput');
+      if (inp && document.activeElement !== inp && inp.value !== q) inp.value = q;
+    }
     if (!q) {
       state.search = null;
       state.searchLoading = false;
@@ -1940,6 +1991,12 @@
       if (state.tab === 'wave') renderTabContent();
     }
   }
+  function syncLikeButtons(id) {
+    const liked = isLiked(id);
+    document.querySelectorAll('[data-action="like"][data-id]').forEach((b) => {
+      if (b.dataset && b.dataset.id === id) b.classList.toggle('on', liked);
+    });
+  }
   function toggleLike(id) {
     const t = findTrackById(id);
     if (!t) return;
@@ -1950,6 +2007,8 @@
     renderTabContent();
     renderMini();
     renderSheet();
+    renderIsland();
+    syncLikeButtons(id);
     toast(idx >= 0 ? 'Убрано из любимых' : 'Добавлено в любимые');
   }
   function openModal(html) {
@@ -2681,6 +2740,7 @@
       case 'clear-search':
         state.q = '';
         state.search = null;
+        { const inp = $('#searchInput'); if (inp) inp.value = ''; }
         renderTabContent();
         setTimeout(() => { const i = $('#searchInput'); if (i) i.focus(); }, 30);
         return;
@@ -2878,6 +2938,7 @@
     if (!t || !t.id) return;
     if (t.id === 'searchInput') {
       const v = t.value;
+      const c = $('#searchClear'); if (c) c.style.display = v ? '' : 'none';
       clearTimeout(searchTimer);
       searchTimer = setTimeout(() => { doSearch(v, false); }, 450);
       return;
