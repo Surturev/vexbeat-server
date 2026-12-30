@@ -2168,17 +2168,39 @@
     return true;
   }
 
-  window.addEventListener('appUrlOpen', (e) => {
+  function handleGoogleDeepLink(rawUrl) {
     try {
-      const url = new URL(e.url);
+      if (!rawUrl) return false;
+      const url = new URL(String(rawUrl));
       const h = new URLSearchParams(url.hash && url.hash.length > 1 ? url.hash.slice(1) : '');
       const p = url.searchParams;
       if (!p.get('code') && !p.get('error') && (h.get('code') || h.get('error'))) {
         h.forEach((v, k) => p.append(k, v));
       }
+      if (!p.get('vexproto')) return false;
+      try { const bp = browserPlugin(); if (bp && typeof bp.close === 'function') Promise.resolve(bp.close()).catch(function () {}); } catch {}
       finishGoogleCallback(p);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  window.addEventListener('appUrlOpen', (e) => { handleGoogleDeepLink(e && e.url); });
+
+  (function hookCapacitorDeepLinks() {
+    try {
+      const cap = window.Capacitor;
+      const CapApp = cap && cap.Plugins && cap.Plugins.App;
+      if (!CapApp) return;
+      if (typeof CapApp.addListener === 'function') {
+        CapApp.addListener('appUrlOpen', (ev) => { handleGoogleDeepLink(ev && ev.url); });
+      }
+      if (typeof CapApp.getLaunchUrl === 'function') {
+        CapApp.getLaunchUrl().then((res) => { if (res && res.url) handleGoogleDeepLink(res.url); }).catch(() => {});
+      }
     } catch {}
-  });
+  })();
 
   /* ---------------- Native media session (Android notification / quick panel) ---------------- */
   const NativeMedia = {

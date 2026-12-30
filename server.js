@@ -1132,6 +1132,11 @@ async function searchLyrics(payload) {
 
 /* ==== end extracted ==== */
 
+const GOOGLE_AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
+const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
+const GOOGLE_ISSUERS = ['https://accounts.google.com', 'accounts.google.com'];
+const googleStates = new Map();
+
 function googleClientConfig() {
   let raw = null;
   try {
@@ -1147,10 +1152,11 @@ function googleClientConfig() {
     }
   }
   const clientId = String(process.env.VEXBEAT_GOOGLE_CLIENT_ID || raw.clientId || raw.installed?.client_id || raw.web?.client_id || '').trim();
+  const clientSecret = String(process.env.VEXBEAT_GOOGLE_CLIENT_SECRET || raw.clientSecret || raw.installed?.client_secret || raw.web?.client_secret || '').trim();
   const desktop = String(process.env.VEXBEAT_GOOGLE_DESKTOP_REDIRECT || raw.desktop || raw.desktopRedirect || '').trim();
   const android = String(process.env.VEXBEAT_GOOGLE_ANDROID_REDIRECT || raw.android || raw.androidRedirect || '').trim();
   const mobile = String(process.env.VEXBEAT_GOOGLE_MOBILE_REDIRECT || raw.mobile || raw.mobileRedirect || '').trim();
-  return { clientId, desktop, android, mobile };
+  return { clientId, clientSecret, desktop, android, mobile };
 }
 
 function googleEnabled() {
@@ -1174,14 +1180,41 @@ function parseGoogleCallbackUrl(raw) {
     const proto = String(u.searchParams.get('vexproto') || '').toLowerCase();
     const scheme = String(u.searchParams.get('vexscheme') || '').toLowerCase();
     const state = u.searchParams.get('state') || '';
-    if (proto === 'vexbeat' && scheme) return { kind: 'native', state, scheme };
-    if (proto === 'cap') return { kind: 'cap', state };
-    return { kind: 'desktop', state, code: u.searchParams.get('code') || '', error: u.searchParams.get('error') || '' };
+    const code = u.searchParams.get('code') || '';
+    const error = u.searchParams.get('error') || '';
+    if (proto === 'vexbeat' && scheme) return { kind: 'native', state, scheme, code, error };
+    if (proto === 'cap') return { kind: 'cap', state, code, error };
+    return { kind: 'desktop', state, code, error };
   } catch {
     return null;
   }
 }
 
+
+async function mobileGoogleToken(body) {
+  const cb = parseGoogleCallbackUrl(body && body.callback);
+  if (!cb || !cb.state) return { ok: false, error: 'Некорректный redirect.' };
+  const pending = googleStates.get(cb.state);
+  if (!pending || pending.used) return { ok: false, error: 'Ссылка устарела — начни вход заново.' };
+  if (cb.kind === 'native') {
+    if (pending.kind !== 'native' || String(body.scheme || '').toLowerCase() !== cb.scheme) return { ok: false, error: 'Не совпадает схема приложения.' };
+  } else if (cb.kind === 'cap') {
+    if (pending.kind !== 'cap') return { ok: false, error: 'Не совпадает приложение.' };
+  } else {
+    return { ok: false, error: 'Некорректный redirect.' };
+  }
+  pending.used = true;
+  googleStates.delete(cb.state);
+  if (cb.error) return { ok: false, error: 'Вход через Google отменён.' };
+  if (!cb.code) return { ok: false, error: 'Google не передал код.' };
+  const res = await completeGoogleLogin({ code: cb.code, redirectUri: pending.redirectUri, codeVerifier: pending.verifier });
+  if (!res.ok) return res;
+  const user = upsertLocalCloudUser(res.user);
+  saveUsers();
+  await ensureAdminFlag(user);
+  await ensureMobileUserCloud(user);
+  return { ok: true, user: cloud.adminPublicUser(res.user), token: newMobileToken(user.id) };
+}
 
 async function completeGoogleLogin({ idToken, code, redirectUri, codeVerifier }) {
   if (!cloud) return { ok: false, error: 'Облачные аккаунты сейчас недоступны.' };
@@ -1193,7 +1226,7 @@ async function completeGoogleLogin({ idToken, code, redirectUri, codeVerifier })
       const r = await fetch(GOOGLE_TOKEN_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({ code, client_id: cfg.clientId, redirect_uri: redirectUri, grant_type: 'authorization_code', code_verifier: codeVerifier }).toString(),
+        body: new URLSearchParams({ code, client_id: cfg.clientId, ...(cfg.clientSecret ? { client_secret: cfg.clientSecret } : {}), redirect_uri: redirectUri, grant_type: 'authorization_code', code_verifier: codeVerifier }).toString(),
       });
       const j = await r.json();
       if (!r.ok || !j || !j.id_token) return { ok: false, error: (j && (j.error_description || j.error)) || 'Google не выдал токен.' };
@@ -1417,6 +1450,7 @@ async function handleMobileApi(req, res, u) {
       const schemeFor = native ? scheme : cap;
       if (!schemeFor) return json(200, { ok: false, error: 'Не указано приложение.' });
       const redirectUri = cfg.android;
+      for (const [k, v] of googleStates) if (v && v.at && Date.now() - v.at > 20 * 60 * 1000) googleStates.delete(k);
       const state = crypto.randomBytes(18).toString('hex');
       const verifier = crypto.randomBytes(32).toString('base64url');
       const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
@@ -1438,6 +1472,32 @@ async function handleMobileApi(req, res, u) {
       authUrl.searchParams.set('code_challenge_method', 'S256');
       authUrl.searchParams.set('prompt', 'select_account');
       return json(200, { ok: true, url: authUrl.toString(), state });
+    }
+    if (req.method === 'GET' && p === '/m/api/google/redirect') {
+      const q = u.searchParams;
+      const state = q.get('state') || '';
+      const code = q.get('code') || '';
+      const err = q.get('error') || '';
+      const pending = state ? googleStates.get(state) : null;
+      const showPage = (title, text) => {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(`<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>VexBeat</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#000;color:#f2f2f2;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;text-align:center;padding:24px}div{max-width:360px}h1{font-size:22px;margin:0 0 10px}p{color:#8e8e93;line-height:1.5;margin:0}</style></head><body><div><h1>${title}</h1><p>${text}</p></div></body></html>`);
+      };
+      if (!pending || pending.used) return showPage('Ссылка устарела', 'Запусти вход через Google ещё раз в приложении VexBeat.');
+      const tail = err ? `&error=${encodeURIComponent(err)}` : `&code=${encodeURIComponent(code)}`;
+      if (pending.kind === 'native') {
+        const scheme = String(pending.scheme || 'vexbeat').toLowerCase();
+        const target = `${scheme}://oauth2redirect?vexproto=vexbeat&vexscheme=${encodeURIComponent(scheme)}&state=${encodeURIComponent(state)}${tail}`;
+        res.writeHead(302, { Location: target, 'Cache-Control': 'no-store' });
+        res.end();
+        return;
+      }
+      if (pending.kind === 'cap') {
+        res.writeHead(302, { Location: `https://localhost/oauth2redirect?vexproto=cap&state=${encodeURIComponent(state)}${tail}`, 'Cache-Control': 'no-store' });
+        res.end();
+        return;
+      }
+      return showPage('Вход через Google', 'Вернись в приложение VexBeat.');
     }
     if (req.method === 'POST' && p === '/m/api/google/pc') {
       return json(200, { ok: false, error: 'Вход с подтверждением на ПК недоступен на сервере — используй вход через Google в приложении.' });
