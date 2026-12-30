@@ -2175,22 +2175,22 @@
     if (sp.get('vexproto') !== 'vexbeat' && sp.get('vexproto') !== 'cap') return false;
     const native = sp.get('vexproto') === 'vexbeat';
     const scheme = (sp.get('vexscheme') || APP_SCHEME).toLowerCase();
-    const state = sp.get('state') || '';
+    const oauthState = sp.get('state') || '';
     const code = sp.get('code') || '';
     const err = sp.get('error') || '';
     try {
       history.replaceState({}, '', location.pathname);
     } catch {}
-    if (!state || (!code && !err)) return false;
+    if (!oauthState || (!code && !err)) return false;
     state.profileBusy = true;
     state.profileError = '';
     googleBusy = false;
     render();
     try {
       const cb = native
-        ? `${scheme}:/oauth2redirect?vexproto=vexbeat&vexscheme=${encodeURIComponent(scheme)}&state=${encodeURIComponent(state)}${err ? '&error=' + encodeURIComponent(err) : '&code=' + encodeURIComponent(code)}`
-        : `https://localhost/oauth2redirect?vexproto=cap&state=${encodeURIComponent(state)}${err ? '&error=' + encodeURIComponent(err) : '&code=' + encodeURIComponent(code)}`;
-      const res = await apiPost('/m/api/google/callback', { callback: cb, scheme, state, code, error: err });
+        ? `${scheme}:/oauth2redirect?vexproto=vexbeat&vexscheme=${encodeURIComponent(scheme)}&state=${encodeURIComponent(oauthState)}${err ? '&error=' + encodeURIComponent(err) : '&code=' + encodeURIComponent(code)}`
+        : `https://localhost/oauth2redirect?vexproto=cap&state=${encodeURIComponent(oauthState)}${err ? '&error=' + encodeURIComponent(err) : '&code=' + encodeURIComponent(code)}`;
+      const res = await apiPost('/m/api/google/callback', { callback: cb, scheme, state: oauthState, code, error: err });
       if (res && res.ok && res.user && res.token) {
         applyMobileGoogleAuth(res);
         await pullCloudLibrary();
