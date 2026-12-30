@@ -952,11 +952,18 @@ function shuffleArray(arr) {
 
 async function buildWave(rawQuery, opts = {}) {
   const plus = Boolean(opts && opts.plus);
-  let queries = [];
   const query = String(rawQuery || '').trim();
-  if (query) queries = [query];
+  const seedArtists = Array.isArray(opts.artists) ? opts.artists.map((s) => String(s || '').trim()).filter(Boolean).slice(0, 5) : [];
+  const seedTags = Array.isArray(opts.tags) ? opts.tags.map((s) => String(s || '').trim()).filter(Boolean).slice(0, 4) : [];
+  let queries = [];
   let picked = 'auto';
-  if (!queries.length) {
+  if (query) {
+    queries = [query];
+  } else if (seedArtists.length || seedTags.length) {
+    // Personal wave: seed by the user's own listening history (artists) + detected genres.
+    queries = [...seedArtists, ...seedTags].slice(0, 7);
+    picked = 'taste';
+  } else {
     const user = getCurrentUser();
     const genres = (user && Array.isArray(user.genres) ? user.genres : []) || [];
     const mapName = {
@@ -985,6 +992,28 @@ async function buildWave(rawQuery, opts = {}) {
     queries = shuffleArray([...new Set(queries)]).slice(0, 3);
   }
   const rawPool = [];
+  if (picked === 'taste') {
+    const scored = new Map();
+    const results = await Promise.allSettled(queries.map((q) => handleSearch(q, { plus })));
+    results.forEach((r, qi) => {
+      if (r.status !== 'fulfilled') return;
+      const q = queries[qi];
+      const list = Array.isArray(r.value && r.value.tracks) ? r.value.tracks : [];
+      const ql = q.toLowerCase();
+      list.slice(0, 22).forEach((tr, i) => {
+        if (!tr || !tr.id) return;
+        let s = Math.max(1, 16 - i);
+        const hay = (String(tr.artist || '') + ' ' + String(tr.title || '') + ' ' + String(tr.album || '')).toLowerCase();
+        if (hay.includes(ql)) s += 10;
+        else s *= 0.35;
+        const cur = scored.get(tr.id) || { t: tr, s: 0 };
+        cur.s += s;
+        scored.set(tr.id, cur);
+      });
+    });
+    const ordered = [...scored.values()].sort((a, b) => b.s - a.s).map((x) => x.t);
+    return { query, queries, mood: 'taste', seeds: { artists: seedArtists, tags: seedTags }, tracks: dedupeTracks(ordered).slice(0, plus ? 60 : 36) };
+  }
   for (const q of queries) {
     try {
       const res = await handleSearch(q, { plus });
@@ -1344,7 +1373,9 @@ async function handleMobileApi(req, res, u) {
     }
     if (req.method === 'GET' && p === '/m/api/wave') {
       const plus = await mobileTokenPlus(u.searchParams.get('token') || '');
-      return json(200, await buildWave(u.searchParams.get('query') || '', { plus }));
+      const artists = String(u.searchParams.get('artists') || '').split('|').map((s) => s.trim()).filter(Boolean).slice(0, 5);
+      const tags = String(u.searchParams.get('tags') || '').split('|').map((s) => s.trim()).filter(Boolean).slice(0, 4);
+      return json(200, await buildWave(u.searchParams.get('query') || '', { plus, artists, tags }));
     }
     if (req.method === 'GET' && p === '/m/api/lyrics') {
       return json(

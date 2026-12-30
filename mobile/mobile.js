@@ -117,7 +117,7 @@
     calm: ['calm music', 'relaxing music', 'acoustic chill'],
     nostalgia: ['nostalgia hits', '2000s hits', 'throwback'],
     sad: ['sad songs', 'melancholic music', 'sad piano'],
-    auto: ['популярная музыка', 'hits', 'pop', 'rock hits', 'electronic dance'],
+    auto: ['популярная музыка', 'hits', 'pop', 'electronic dance'],
   };
   function wavePeriodLabel() {
     const h = new Date().getHours();
@@ -377,7 +377,7 @@
     if (waveRefillBusy) return false;
     waveRefillBusy = true;
     try {
-      const res = await apiGet('/m/api/wave?query=' + encodeURIComponent(waveQuery()) + (state.token ? '&token=' + encodeURIComponent(state.token) : ''));
+      const res = await apiGet('/m/api/wave?' + waveRequestQuery());
       if (res && res.tracks && res.tracks.length) {
         const have = new Set(state.queue.map((t) => t.id));
         const extra = res.tracks.filter((t) => t && !have.has(t.id) && !(state.banned && state.banned[t.id]));
@@ -1808,6 +1808,51 @@
     state.searchLoading = false;
     if (state.tab === 'search') renderTabContent();
   }
+  const WAVE_TASTE_RE = [
+    ['hardstyle', /hardstyle|хардстайл/i],
+    ['hardcore', /hardcore|хардкор/i],
+    ['phonk', /phonk|фонк/i],
+    ['rap', /моргенштерн|morgenshtern|\brap\b|рэп|хип-хоп|хип хоп|hip-hop|hip hop|\btrap\b|\bдрилл\b|\bdrill\b/i],
+    ['techno', /techno|техно/i],
+    ['house', /deep house|tech house|\bhouse\b|хаус/i],
+    ['dubstep', /dubstep|дабстеп/i],
+    ['dnb', /drum.?n.?bass|drum and bass|\bdnb\b/i],
+    ['electronic', /electronic|электронн|\belectro\b|synthwave|\bedm\b|dance music/i],
+    ['rock', /\brock\b|(?<![а-яё])рок(?![а-яё])|\bmetal\b|металл?/i],
+    ['jazz', /\bjazz\b|джаз/i],
+    ['lofi', /lofi|lo-fi|лоу-?фай/i],
+    ['classical', /classical|классик/i],
+    ['chill', /\bchill\b|релакс|relax/i],
+  ];
+  function waveTaste() {
+    const artists = new Map();
+    const tags = new Map();
+    const addArtist = (name, w) => {
+      const k = String(name || '').replace(/\s+/g, ' ').trim();
+      if (!k || k.length < 2 || k.length > 48) return;
+      if (/^(soundcloud|various|unknown|неизвестен|сборник|микс|mix|music|музыка|хиты|hits)$/i.test(k)) return;
+      const key = k.toLowerCase();
+      const cur = artists.get(key) || { name: k, w: 0 };
+      cur.w += w;
+      artists.set(key, cur);
+    };
+    const addTrack = (t, w) => {
+      if (!t) return;
+      addArtist(t.artist, w);
+      const title = String(t.title || '');
+      const di = title.indexOf(' - ');
+      if (di > 0 && di <= 32) addArtist(title.slice(0, di), w * 0.9);
+      const hay = (title + ' ' + (t.artist || '') + ' ' + (t.album || '')).toLowerCase();
+      for (const [tag, re] of WAVE_TASTE_RE) if (re.test(hay)) tags.set(tag, (tags.get(tag) || 0) + w);
+    };
+    const recent = state.library.recent || [];
+    const liked = state.library.liked || [];
+    recent.slice(0, 40).forEach((t, i) => addTrack(t, i < 10 ? 3 : 2));
+    liked.slice(0, 40).forEach((t) => addTrack(t, 2));
+    const topArtists = [...artists.values()].sort((a, b) => b.w - a.w).slice(0, 4).map((x) => x.name);
+    const topTags = [...tags.entries()].sort((a, b) => b[1] - a[1]).filter((x) => x[1] >= 2).slice(0, 3).map((x) => x[0]);
+    return { artists: topArtists, tags: topTags };
+  }
   function waveQuery() {
     const list = WAVE_TAGS[state.waveMood] || WAVE_TAGS.auto;
     let q = list[Math.floor(Math.random() * list.length)];
@@ -1817,13 +1862,27 @@
     else if (state.waveLang === 'instr') q += ' instrumental';
     return q;
   }
+  function waveRequestQuery() {
+    const sp = new URLSearchParams();
+    const explicitMood = state.waveMood && state.waveMood !== 'auto';
+    if (explicitMood) {
+      sp.set('query', waveQuery());
+    } else {
+      const taste = waveTaste();
+      if (taste.artists.length) sp.set('artists', taste.artists.join('|'));
+      if (taste.tags.length) sp.set('tags', taste.tags.join('|'));
+      if (!taste.artists.length && !taste.tags.length) sp.set('query', waveQuery());
+    }
+    if (state.token) sp.set('token', state.token);
+    return sp.toString();
+  }
   async function startWave(fromHome) {
     if (state.waveLoading) return;
     state.waveLoading = true;
     if (state.tab !== 'wave') { state.tab = 'wave'; state.filterOpen = false; state.islandOpen = false; resetScroll(); }
     render();
     try {
-      const res = await apiGet('/m/api/wave?query=' + encodeURIComponent(waveQuery()) + (state.token ? '&token=' + encodeURIComponent(state.token) : ''));
+      const res = await apiGet('/m/api/wave?' + waveRequestQuery());
       state.wave = res;
       state.waveLoading = false;
       if (state.tab === 'wave') renderTabContent();
