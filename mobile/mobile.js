@@ -178,7 +178,7 @@
     playing: false,
     loadingTrack: false,
     sheet: false,
-    lyrics: { open: false, key: '', loading: false, data: null, error: '' },
+    lyrics: { open: false, key: '', loading: false, data: null, error: '', lines: null, active: -1 },
     pendingTrack: null,
     mediaFilter: 'all',
     filterOpen: false,
@@ -314,7 +314,7 @@
     if (!track) return;
     state.current = track;
     state.loadingTrack = true;
-    state.lyrics = { open: false, key: '', loading: false, data: null, error: '' };
+    state.lyrics = { open: false, key: '', loading: false, data: null, error: '', lines: null, active: -1 };
     renderMini();
     renderSheet();
     try {
@@ -486,6 +486,8 @@
     ['all', 'Все'],
   ];
   const ICON2 = {
+    lyrics: '<svg viewBox="0 0 24 24"><path d="M9.5 7.5c-2.8 1-4.5 3.2-4.5 6.3V17h5v-5H7.2c.2-1.3 1-2.3 2.3-2.8z"/><path d="M18.5 7.5c-2.8 1-4.5 3.2-4.5 6.3V17h5v-5h-2.8c.2-1.3 1-2.3 2.3-2.8z"/></svg>',
+    share: '<svg viewBox="0 0 24 24"><circle cx="18" cy="5.5" r="2.6"/><circle cx="6" cy="12" r="2.6"/><circle cx="18" cy="18.5" r="2.6"/><path d="m8.3 10.8 7.4-4.1M8.3 13.2l7.4 4.1"/></svg>',
     check: '<svg viewBox="0 0 24 24"><path d="m5 12.4 4.2 4.1L19 6.5"/></svg>',
     refresh: '<svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.3-4.2L4 9"/><path d="M4 5v4h4"/><path d="M4 13a8 8 0 0 0 14.3 4.2L20 15"/><path d="M20 19v-4h-4"/></svg>',
     sliders: '<svg viewBox="0 0 24 24"><path d="M4 8h9"/><path d="M18 8h2"/><circle cx="15.5" cy="8" r="2.2"/><path d="M4 16h4"/><path d="M13 16h7"/><circle cx="10.5" cy="16" r="2.2"/></svg>',
@@ -1262,26 +1264,198 @@
     const left = Math.max(0, Math.round((state.sleepAt - Date.now()) / 60000));
     return left + ' мин';
   }
+  /* ---------------- Share by link ---------------- */
+  function b64urlEnc(str) {
+    const bin = unescape(encodeURIComponent(str));
+    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+  function b64urlDec(s) {
+    let b = String(s || '').replace(/-/g, '+').replace(/_/g, '/');
+    while (b.length % 4) b += '=';
+    return decodeURIComponent(escape(atob(b)));
+  }
+  function buildShareLink(track) {
+    if (!track) return '';
+    const t = {
+      v: 1,
+      id: String(track.id || ''),
+      source: String(track.source || ''),
+      sourceId: String(track.sourceId || ''),
+      title: String(track.title || ''),
+      artist: String(track.artist || ''),
+      album: String(track.album || ''),
+      cover: String(track.cover || ''),
+      durationSec: Math.round(Number(track.durationSec) || 0),
+      previewUrl: String(track.previewUrl || ''),
+      streamUrl: String(track.streamUrl || ''),
+      preview: Boolean(track.preview),
+      uncensored: Boolean(track.uncensored),
+    };
+    const base = IS_NATIVE ? (serverBase() || DEFAULT_SERVER) : location.origin;
+    return String(base).replace(/\/+$/, '') + '/?track=' + b64urlEnc(JSON.stringify(t));
+  }
+  async function copyShareLink() {
+    const link = state.shareLink || '';
+    if (!link) return;
+    let ok = false;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) { await navigator.clipboard.writeText(link); ok = true; }
+    } catch {}
+    if (!ok) {
+      try {
+        const inp = $('#shareLinkInput');
+        if (inp) { inp.focus(); inp.select(); inp.setSelectionRange(0, 99999); ok = document.execCommand('copy'); }
+      } catch {}
+    }
+    haptic(8);
+    toast(ok ? 'Ссылка скопирована' : 'Не удалось скопировать — выдели ссылку вручную');
+  }
+  function openShareModal(track) {
+    if (!track) return;
+    if (track.source === 'local') { toast('Локальный файл нельзя отправить по ссылке'); return; }
+    const link = buildShareLink(track);
+    state.shareLink = link;
+    const canShare = typeof navigator !== 'undefined' && typeof navigator.share === 'function';
+    openModal(`
+      <h3 class="modal-title">Поделиться треком</h3>
+      <p class="modal-lead">${esc(track.title)} — ${esc(track.artist)}</p>
+      <div class="ql-share-wrap">
+        <div class="ql-share-row"><input id="shareLinkInput" type="text" readonly value="${esc(link)}" /><button class="btn btn-primary" type="button" data-action="copy-share-link">Скопировать</button></div>
+        <p class="modal-lead" style="margin:10px 0 0">Открой ссылку в браузере — VexBeat сразу включит этот трек.</p>
+      </div>
+      ${canShare ? '<button class="btn btn-primary btn-block" type="button" data-action="native-share-link" style="margin-top:10px">Отправить через…</button>' : ''}
+      <button class="btn btn-ghost btn-block modal-close" data-action="close-modal">Закрыть</button>`);
+  }
+  async function openSharedTrack() {
+    try {
+      const sp = new URLSearchParams(location.search);
+      let raw = sp.get('track');
+      if (!raw && location.hash && location.hash.length > 1) {
+        const hp = new URLSearchParams(location.hash.slice(1));
+        raw = hp.get('track');
+      }
+      if (!raw) return false;
+      const data = JSON.parse(b64urlDec(raw));
+      if (!data || typeof data !== 'object' || !data.id || !data.title || !data.source) return false;
+      const track = {
+        id: String(data.id),
+        source: String(data.source),
+        sourceId: String(data.sourceId || ''),
+        title: String(data.title || ''),
+        artist: String(data.artist || ''),
+        album: String(data.album || ''),
+        cover: String(data.cover || ''),
+        durationSec: Number(data.durationSec) || 0,
+        previewUrl: String(data.previewUrl || ''),
+        streamUrl: String(data.streamUrl || ''),
+        preview: Boolean(data.preview),
+        uncensored: Boolean(data.uncensored),
+      };
+      try { history.replaceState(null, '', location.pathname); } catch {}
+      state.sheet = true;
+      await playQueue([track], 0);
+      render();
+      renderSheet();
+      toast('Трек по ссылке: ' + track.title);
+      return true;
+    } catch { return false; }
+  }
+  function parseLrc(synced) {
+    const out = [];
+    const raw = String(synced || '');
+    if (!raw) return out;
+    for (const row of raw.split(/\r?\n/)) {
+      const tags = [...row.matchAll(/\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]/g)];
+      if (!tags.length) continue;
+      const text = row.replace(/\[[^\]]*\]/g, '').trim();
+      if (!text) continue;
+      for (const mm of tags) {
+        const frac = mm[3] ? Number('0.' + mm[3]) : 0;
+        out.push({ t: Number(mm[1]) * 60 + Number(mm[2]) + frac, text });
+      }
+    }
+    out.sort((a, b) => a.t - b.t);
+    return out;
+  }
+  function updateLyricsUi(cur, instant) {
+    const ly = state.lyrics;
+    if (!ly || !ly.open) return;
+    const lines = ly.lines;
+    if (!lines || !lines.length) return;
+    let idx = -1;
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i].t <= cur + 0.2) idx = i; else break;
+    }
+    if (idx === ly.active && !instant) return;
+    ly.active = idx;
+    const box = $('#lyricsBox');
+    if (!box) return;
+    const els = box.querySelectorAll('.lyr-line');
+    els.forEach((el, i) => {
+      el.classList.toggle('active', i === idx);
+      el.classList.toggle('past', idx >= 0 && i < idx);
+    });
+    const el = els[idx];
+    if (el) {
+      const top = el.offsetTop - box.clientHeight * 0.4 + el.offsetHeight / 2;
+      try { box.scrollTo({ top: Math.max(0, top), behavior: instant ? 'auto' : 'smooth' }); } catch { box.scrollTop = Math.max(0, top); }
+    }
+  }
+  function renderLyricsSheet(sheet, t) {
+    const ly = state.lyrics;
+    sheet.classList.add('lyr-mode');
+    sheet.hidden = false;
+    let body = '';
+    if (ly.loading) {
+      body = '<div class="lyr-skel" aria-hidden="true"><i style="width:72%"></i><i style="width:54%"></i><i style="width:84%"></i><i style="width:46%"></i><i style="width:66%"></i></div>';
+    } else if (ly.error) {
+      const errText = String(ly.error || '');
+      const notFound = !errText || /Текст не найден/i.test(errText);
+      body = `<div class="lyr-empty"><div class="lyr-empty-ic">${ICON2.lyrics}</div><b>Текст не найден</b><span>${notFound ? 'Для этого трека пока нет текста — попробуй другую песню.' : esc(errText)}</span><button class="btn btn-ghost" data-action="lyrics-retry">Попробовать снова</button></div>`;
+    } else if (ly.data && ly.data.instrumental) {
+      body = `<div class="lyr-empty"><div class="lyr-empty-ic">${ICON2.lyrics}</div><b>Инструментал</b><span>В этом треке нет слов — только музыка.</span></div>`;
+    } else if (ly.data && ly.lines && ly.lines.length) {
+      body = `<div class="lyr-scroll lyr-synced" id="lyricsBox">${ly.lines.map((l, i) => `<button class="lyr-line" type="button" data-action="lyr-seek" data-t="${l.t}" data-i="${i}">${esc(l.text)}</button>`).join('')}</div>`;
+    } else if (ly.data) {
+      const plain = String(ly.data.plain || lyricsText() || '').trim();
+      const lines = plain ? plain.split(/\r?\n/).map((s) => s.trim()).filter(Boolean) : [];
+      body = lines.length
+        ? `<div class="lyr-scroll lyr-plain" id="lyricsBox">${lines.map((line, i) => `<p class="lyr-pline" style="animation-delay:${Math.min(i * 26, 480)}ms">${esc(line)}</p>`).join('')}</div>`
+        : `<div class="lyr-empty"><div class="lyr-empty-ic">${ICON2.lyrics}</div><b>Текста пока нет</b><span>Попробуй открыть другую песню.</span></div>`;
+    } else {
+      body = `<div class="lyr-empty"><div class="lyr-empty-ic">${ICON2.lyrics}</div><b>Текст не найден</b><span>Для этого трека нет текста.</span></div>`;
+    }
+    sheet.innerHTML = `
+      <div class="sheet-bg"></div>
+      <div class="lyr-head">
+        <button class="circle-btn" data-action="toggle-lyrics" aria-label="Назад к плееру">${ICON.down}</button>
+        <span class="sheet-pill lyr-pill">${ICON2.lyrics}<span>Текст песни</span></span>
+        <button class="circle-btn" data-action="share-current" aria-label="Поделиться">${ICON2.share}</button>
+      </div>
+      <div class="lyr-meta">
+        <h2>${esc(t.title)}</h2>
+        <span>${esc(t.artist)}</span>
+      </div>
+      ${body}`;
+    setBgImage(sheet.querySelector('.sheet-bg'), t.cover);
+    if (ly.data && ly.lines && ly.lines.length) updateLyricsUi(audio.currentTime || 0, true);
+  }
   function renderSheet() {
     const sheet = $('#sheet');
     if (!sheet) return;
     if (!state.sheet || !state.current) {
+      sheet.classList.remove('lyr-mode');
       sheet.hidden = true;
       sheet.innerHTML = '';
       return;
     }
     const t = state.current;
+    if (state.lyrics.open) { renderLyricsSheet(sheet, t); return; }
+    sheet.classList.remove('lyr-mode');
     const liked = isLiked(t.id);
     const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : t.durationSec || 0;
     const cur = audio.currentTime || 0;
     const rest = Math.max(0, dur - cur);
-    const ly = state.lyrics;
-    let lyBody = '';
-    if (ly.open) {
-      if (ly.loading) lyBody = '<div class="notice"><span class="spinner"></span> Загружаем текст…</div>';
-      else if (ly.error) lyBody = `<div class="notice">${esc(ly.error)}</div>`;
-      else if (ly.data) lyBody = `<div class="sheet-lyrics" id="lyricsBox">${esc(lyricsText() || 'Текст не найден')}</div>`;
-    }
     sheet.hidden = false;
     sheet.innerHTML = `
       <div class="sheet-bg"></div>
@@ -1297,10 +1471,11 @@
           <div class="sheet-artist">${esc(t.artist)}</div>
         </div>
         <div class="sheet-actions">
-          <button class="sa-circle sa-lyrics" data-action="toggle-lyrics" aria-label="Текст песни">T</button>
+          <button class="sa-circle sa-lyrics" data-action="toggle-lyrics" aria-label="Текст песни">${ICON2.lyrics}</button>
           <div class="sa-capsule">
             <button class="sa-btn ${liked ? 'on' : ''}" data-action="like-current" aria-label="Мне нравится">${ICON.heart}</button>
             <button class="sa-btn" data-action="add-current" aria-label="В плейлист">${ICON.plus}</button>
+            <button class="sa-btn" data-action="share-current" aria-label="Поделиться">${ICON2.share}</button>
             <button class="sa-btn" data-action="open-queue" aria-label="Очередь">${ICON2.queue}</button>
           </div>
           <button class="sa-circle" data-action="open-wave-settings" aria-label="Настроить микс">${ICON2.sliders}</button>
@@ -1319,7 +1494,6 @@
           <button class="sc-circle ${state.shuffle ? 'on' : ''}" data-action="toggle-shuffle" aria-label="Перемешать">${ICON2.shuffle}</button>
         </div>
         <div class="sheet-extra"><span class="sheet-source">${esc(sourceName(t.source))}${t.uncensored ? ' · без цензуры' : ''}</span><button class="sleep-btn ${state.sleepAt ? 'on' : ''}" data-action="sleep-timer" aria-label="Таймер сна">${state.sleepAt ? 'Таймер сна · ' + sleepLeftLabel() : 'Таймер сна'}</button></div>
-        ${lyBody}
       </div>`;
     setBgImage(sheet.querySelector('.sheet-bg'), t.cover);
   }
@@ -1716,8 +1890,13 @@
       const qs = new URLSearchParams({ title: t.title || '', artist: t.artist || '', duration: String(t.durationSec || 0) });
       const r = await apiGet('/m/api/lyrics?' + qs.toString());
       state.lyrics.loading = false;
-      if (r && (r.ok || r.instrumental)) state.lyrics.data = r;
-      else state.lyrics.error = (r && r.error) || 'Текст не найден';
+      if (r && (r.ok || r.instrumental)) {
+        state.lyrics.data = r;
+        state.lyrics.lines = parseLrc(r.synced);
+        state.lyrics.active = -1;
+      } else {
+        state.lyrics.error = (r && r.error) || 'Текст не найден';
+      }
     } catch {
       state.lyrics.loading = false;
       state.lyrics.error = 'Не удалось загрузить текст';
@@ -2136,6 +2315,7 @@
       if (now - NativeIsland.lastSync > 400) NativeIsland.sync();
     }
     if (NativeMedia.available) NativeMedia.sync();
+    if (state.lyrics && state.lyrics.open) updateLyricsUi(cur);
   }
 
   async function handleAction(action, el, e) {
@@ -2484,8 +2664,46 @@
       case 'toggle-lyrics': {
         const ly = state.lyrics;
         ly.open = !ly.open;
+        haptic(6);
+        renderSheet();
         if (ly.open) loadLyrics();
-        else renderSheet();
+        return;
+      }
+      case 'share-current': {
+        haptic(8);
+        if (state.current) openShareModal(state.current);
+        return;
+      }
+      case 'copy-share-link': {
+        await copyShareLink();
+        return;
+      }
+      case 'native-share-link': {
+        if (state.shareLink && navigator.share && state.current) {
+          try { await navigator.share({ title: state.current.title + ' — ' + state.current.artist, text: 'Послушай в VexBeat', url: state.shareLink }); } catch {}
+        }
+        return;
+      }
+      case 'lyrics-retry': {
+        const ly = state.lyrics;
+        ly.data = null;
+        ly.key = '';
+        ly.error = '';
+        ly.lines = null;
+        ly.active = -1;
+        loadLyrics();
+        return;
+      }
+      case 'lyr-seek': {
+        if (!el.dataset.t) return;
+        const t = Number(el.dataset.t);
+        if (!Number.isFinite(t)) return;
+        haptic(6);
+        try { audio.currentTime = t; } catch {}
+        if (audio.paused) audio.play().catch(() => {});
+        const ly = state.lyrics;
+        ly.active = -1;
+        updateLyricsUi(t, true);
         return;
       }
       default:
@@ -2654,6 +2872,7 @@
       await finishGoogleCallback(pendingGoogle);
       return;
     }
+    const sharedOpened = await openSharedTrack();
     if (state.token) restoreSession();
   }
 

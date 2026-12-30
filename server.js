@@ -1007,18 +1007,26 @@ async function searchLyrics(payload) {
   const duration = Number(payload && payload.duration) || 0;
   if (!rawTitle) return { ok: false, error: 'Нет названия трека' };
   let title = rawTitle;
+  let altArtist = '';
+  let altTitle = '';
   if (title.includes(' - ')) {
     const parts = title.split(' - ');
     const maybeArtist = parts[0].trim();
     const maybeTitle = parts.slice(1).join(' - ').trim();
-    if (maybeTitle && maybeArtist && (!artist || artist.toLowerCase().includes(maybeArtist.toLowerCase()) || maybeArtist.toLowerCase().includes(artist.toLowerCase()))) {
-      if (!artist) artist = maybeArtist;
-      title = maybeTitle;
+    if (maybeTitle && maybeArtist) {
+      if (!artist || artist.toLowerCase().includes(maybeArtist.toLowerCase()) || maybeArtist.toLowerCase().includes(artist.toLowerCase())) {
+        if (!artist) artist = maybeArtist;
+        title = maybeTitle;
+      } else {
+        altArtist = maybeArtist;
+        altTitle = maybeTitle;
+      }
     }
   }
   const clean = (str) => String(str || '')
     .replace(/\((?:feat|ft|with|prod|acoustic|live|slowed|speed ?up|nightcore|remix|remaster(?:ed)?|radio edit|version|from )[^)]*\)/gi, ' ')
     .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/\b(?:original\s*(?:ver(?:sion)?\.?)?|slowed(?:\s*\+\s*reverb)?|reverb|sped\s*up|speed\s*up|nightcore|remix|remaster(?:ed)?|unreleased(?:\s+version)?|demo(?:\s+version)?|radio\s*edit|lyrics?|audio|official(?:\s+audio)?)\b/gi, ' ')
     .replace(/\s+/g, ' ')
     .trim();
   const cleanTitle = clean(title) || title;
@@ -1056,6 +1064,12 @@ async function searchLyrics(payload) {
   addQ(`${cleanArtist} ${cleanTitle}`.replace(/\s+/g, ' '));
   addQ(title);
   addQ(cleanTitle);
+  if (altArtist && altTitle) {
+    addQ(`${altArtist} ${altTitle}`.replace(/\s+/g, ' '));
+    addQ(`${clean(altArtist)} ${clean(altTitle)}`.replace(/\s+/g, ' '));
+    addQ(altTitle);
+    addQ(clean(altTitle));
+  }
   let best = null;
   for (const q of queries) {
     const data = await fetchJsonWithTimeout(`https://lrclib.net/api/search?q=${encodeURIComponent(q)}`, 8000);
