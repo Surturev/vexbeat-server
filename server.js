@@ -29,8 +29,7 @@ try {
   const envKeys = JSON.parse(process.env.VEXBEAT_API_KEYS || '{}');
   for (const k of ['jamendo', 'oanor']) if (envKeys[k]) apiKeys[k] = String(envKeys[k]);
 } catch {}
-if (typeof apiKeys.jamendo !== 'string' || !apiKeys.jamendo) apiKeys.jamendo = '';
-if (typeof apiKeys.oanor !== 'string' || !apiKeys.oanor) apiKeys.oanor = '';
+for (const k of ['jamendo', 'oanor']) if (typeof apiKeys[k] !== 'string') apiKeys[k] = '';
 let apiStatusCache = null;
 let library = { liked: [], playlists: [], recent: [], localFolders: [], localTracks: [], searchHistory: [] };
 let appPrefs = {};
@@ -40,8 +39,8 @@ const mobileSessions = new Map();
 function isPlusUser(user) { return Boolean(user && (user.plan === 'plus' || user.plan === 'pro')); }
 async function ensureAdminFlag(user) {
   if (!user) return;
-  const ADMIN_LOGINS = ['surturev'];
-  const ADMIN_EMAILS = ['mintan123p@gmail.com'];
+  const ADMIN_LOGINS = String(process.env.VEXBEAT_ADMIN_LOGINS || '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
+  const ADMIN_EMAILS = String(process.env.VEXBEAT_ADMIN_EMAILS || '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
   const name = String(user.name || '').trim().toLowerCase();
   const email = String(user.email || '').trim().toLowerCase();
   const isAdmin = user.isAdmin === true || ADMIN_LOGINS.includes(name) || (Boolean(email) && ADMIN_EMAILS.includes(email));
@@ -154,7 +153,7 @@ function cleanTrack(track) {
 function hydrateTrack(track) {
   if (!track) return track;
   if (track.cover && /i1\.sndcdn\.com/i.test(String(track.cover))) track = { ...track, cover: fixSoundCloudImage(track.cover) };
-  if (track.source === 'local' && track.localPath) {
+  if (track.source === 'local' && track.localPath && typeof localUrl === 'function') {
     return { ...track, url: localUrl(track.localPath), preview: false };
   }
   const stream = track.streamUrl || '';
@@ -804,27 +803,27 @@ async function handleSearch(rawQuery, opts = {}) {
         censored: scCensored.length,
         uncensored: uncensored.length,
         uncensorFull: plus,
-        error: scRes.status === 'rejected' ? String(scRes.reason && scRes.reason.message) : '',
+        error: '',
       },
       zade: {
         ok: zRes.status === 'fulfilled',
         count: zade.length,
-        error: zRes.status === 'rejected' ? String(zRes.reason && zRes.reason.message) : '',
+        error: '',
       },
       jamendo: {
         ok: jRes.status === 'fulfilled',
         count: jamendo.length,
-        error: jRes.status === 'rejected' ? String(jRes.reason && jRes.reason.message) : '',
+        error: '',
       },
       archive: {
         ok: aRes.status === 'fulfilled',
         count: archive.length,
-        error: aRes.status === 'rejected' ? String(aRes.reason && aRes.reason.message) : '',
+        error: '',
       },
       audius: {
         ok: auRes.status === 'fulfilled',
         count: audius.length,
-        error: auRes.status === 'rejected' ? String(auRes.reason && auRes.reason.message) : '',
+        error: '',
       },
     },
   };
@@ -843,7 +842,7 @@ async function handleHome() {
   if (tracksRes.status === 'fulfilled') {
     chartTracks = (tracksRes.value.data || []).map(normalizeDeezerTrack).filter((t) => t && !t.preview);
   } else {
-    error = String((tracksRes.reason && tracksRes.reason.message) || tracksRes.reason);
+    error = 'Не удалось загрузить чарт';
   }
   if (artistsRes.status === 'fulfilled') {
     chartArtists = (artistsRes.value.data || []).map(normalizeDeezerArtist).filter(Boolean);
@@ -878,7 +877,7 @@ function updateTrackEverywhere(fresh) {
 async function resolveTrack(rawTrack) {
   const track = cleanTrack(rawTrack);
   if (!track) return null;
-  if (track.source === 'local') return hydrateTrack(track);
+  if (track.source === 'local') return typeof localUrl === 'function' ? hydrateTrack(track) : null;
   try {
     if (track.source === 'deezer') {
       const data = await fetchJson(`https://api.deezer.com/track/${encodeURIComponent(track.sourceId)}`);
@@ -1275,11 +1274,30 @@ function serveStatic(res, filePath) {
   try {
     if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('Not found'); return; }
     const type = MOBILE_MIME[path.extname(filePath).toLowerCase()] || 'application/octet-stream';
-    res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'no-cache' });
+    const headers = { 'Content-Type': type, 'Cache-Control': 'no-cache', 'Cross-Origin-Resource-Policy': 'same-origin' };
+    if (type.startsWith('text/html')) {
+      headers['Content-Security-Policy'] = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: https:; connect-src 'self' https:; font-src 'self' data:; worker-src 'self' blob:; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+    }
+    res.writeHead(200, headers);
     fs.createReadStream(filePath).pipe(res);
   } catch { try { res.writeHead(500); res.end('error'); } catch {} }
 }
 
+
+const RATE_WINDOW_MS = 60000;
+const rateBuckets = new Map();
+function rateLimitHit(key, limit) {
+  const now = Date.now();
+  let b = rateBuckets.get(key);
+  if (!b || now - b.start >= RATE_WINDOW_MS) { b = { start: now, count: 0 }; rateBuckets.set(key, b); }
+  b.count++;
+  if (rateBuckets.size > 5000) { for (const [k, v] of rateBuckets) if (now - v.start >= RATE_WINDOW_MS) rateBuckets.delete(k); }
+  return b.count > limit;
+}
+function clientIpOf(req) {
+  const xff = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return xff || (req.socket && req.socket.remoteAddress) || 'unknown';
+}
 
 async function handleMobileApi(req, res, u) {
   const json = (code, obj) => {
@@ -1295,9 +1313,7 @@ async function handleMobileApi(req, res, u) {
         version: APP_VERSION,
         hasCloud: Boolean(cloud),
         google: googleEnabled(),
-        googleDesktop: false,
         googleAndroid: googleHasAndroid(),
-        mobileUrl: mobileUrl(),
       });
     }
     if (req.method === 'GET' && p === '/m/api/home') {
@@ -1434,7 +1450,8 @@ async function handleMobileApi(req, res, u) {
     }
     return json(404, { ok: false, error: 'not found' });
   } catch (e) {
-    return json(500, { ok: false, error: String((e && e.message) || e) });
+    try { console.error('[VexBeat] api error:', (e && (e.stack || e.message)) || e); } catch {}
+    return json(500, { ok: false, error: 'Ошибка сервера.' });
   }
 }
 
@@ -1442,17 +1459,39 @@ async function handleMobileApi(req, res, u) {
 
 const server = http.createServer(async (req, res) => {
   try {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
     const u = new URL(req.url, 'http://mobile.local');
-    const origin = req.headers.origin || '';
-    if (/^(https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?|capacitor:\/\/localhost|ionic:\/\/localhost|https?:\/\/[^/]+)$/i.test(origin) && !/^https?:\/\/evil/i.test(origin)) {
+    const origin = String(req.headers.origin || '');
+    const selfHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').toLowerCase();
+    let originHost = '';
+    try { originHost = origin ? new URL(origin).host.toLowerCase() : ''; } catch {}
+    const originAllowed = Boolean(origin) && (
+      /^(capacitor|ionic):\/\/localhost$/i.test(origin) ||
+      /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin) ||
+      (Boolean(originHost) && Boolean(selfHost) && originHost === selfHost)
+    );
+    if (originAllowed) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-      if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
+      res.setHeader('Access-Control-Max-Age', '600');
     }
+    if (req.method === 'OPTIONS') { res.writeHead(originAllowed ? 204 : 403); res.end(); return; }
     const p = u.pathname;
-    if (p.startsWith('/m/api/')) { await handleMobileApi(req, res, u); return; }
+    if (p.startsWith('/m/api/')) {
+      const ip = clientIpOf(req);
+      const isAuth = p.startsWith('/m/api/auth/') || p.startsWith('/m/api/google/');
+      if (rateLimitHit((isAuth ? 'auth:' : 'api:') + ip, isAuth ? 30 : 300)) {
+        res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8', 'Retry-After': '60', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ ok: false, error: 'Слишком много запросов. Попробуй чуть позже.' }));
+        return;
+      }
+      await handleMobileApi(req, res, u); return;
+    }
     if (p === '/' || p === '/index.html') { serveStatic(res, path.join(ROOT, 'mobile', 'index.html')); return; }
     if (p === '/mobile.css' || p === '/mobile.js' || p === '/manifest.webmanifest') { serveStatic(res, path.join(ROOT, 'mobile', p.slice(1))); return; }
     const m = /^\/(fonts|vendor|assets)\/([A-Za-z0-9._-]+)$/.exec(p);
