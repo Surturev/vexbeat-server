@@ -74,6 +74,17 @@ async function ensureSchema() {
           updated_at BIGINT NOT NULL
         )
       `);
+      await query(`
+        CREATE TABLE IF NOT EXISTS chat_messages (
+          id BIGSERIAL PRIMARY KEY,
+          user_id TEXT NOT NULL DEFAULT '',
+          name TEXT NOT NULL DEFAULT 'Гость',
+          avatar TEXT NOT NULL DEFAULT '',
+          text TEXT NOT NULL DEFAULT '',
+          created_at BIGINT NOT NULL
+        )
+      `);
+      await query(`CREATE INDEX IF NOT EXISTS chat_messages_created_idx ON chat_messages (created_at DESC)`);
     })().catch((e) => {
       schemaPromise = null;
       throw e;
@@ -346,9 +357,59 @@ async function setAppSetting(key, value) {
   return true;
 }
 
+async function chatListMessages(opts = {}) {
+  await ensureSchema();
+  const lim = Math.max(1, Math.min(120, Number(opts.limit) || 80));
+  const after = Math.max(0, Number(opts.afterId) || 0);
+  let res;
+  if (after > 0) {
+    res = await query(
+      'SELECT id, user_id, name, avatar, text, created_at FROM chat_messages WHERE id > $1 ORDER BY id ASC LIMIT $2',
+      [after, lim]
+    );
+  } else {
+    res = await query(
+      'SELECT * FROM (SELECT id, user_id, name, avatar, text, created_at FROM chat_messages ORDER BY id DESC LIMIT $1) t ORDER BY id ASC',
+      [lim]
+    );
+  }
+  return res.rows.map((r) => ({
+    id: Number(r.id),
+    userId: r.user_id || '',
+    name: r.name || 'Гость',
+    avatar: r.avatar || '',
+    text: r.text || '',
+    createdAt: Number(r.created_at) || 0,
+  }));
+}
+
+async function chatAddMessage(msg = {}) {
+  await ensureSchema();
+  const text = String(msg.text || '').replace(/\r/g, '').trim().slice(0, 500);
+  if (!text) return null;
+  const name = String(msg.name || 'Гость').trim().slice(0, 40) || 'Гость';
+  const avatar = /^https:\/\//i.test(String(msg.avatar || '')) ? String(msg.avatar).slice(0, 500) : '';
+  const userId = String(msg.userId || '').slice(0, 80);
+  const now = Date.now();
+  const ins = await query(
+    'INSERT INTO chat_messages (user_id, name, avatar, text, created_at) VALUES ($1, $2, $3, $4, $5) RETURNING id, user_id, name, avatar, text, created_at',
+    [userId, name, avatar, text, now]
+  );
+  const r = ins.rows[0];
+  return {
+    id: Number(r.id),
+    userId: r.user_id || '',
+    name: r.name || name,
+    avatar: r.avatar || '',
+    text: r.text || text,
+    createdAt: Number(r.created_at) || now,
+  };
+}
+
 module.exports = {
   dbUrl: CLOUD_DB_URL,
   register, login, loginWithGoogle, findByGoogle, findByEmail, updateUser, getUser, saveUserData, loadUserData, health,
   listUsers, findUserByLogin, adminPublicUser,
   getAppSetting, setAppSetting,
+  chatListMessages, chatAddMessage,
 };

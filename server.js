@@ -1881,6 +1881,19 @@ function clientIpOf(req) {
   return xff || (req.socket && req.socket.remoteAddress) || 'unknown';
 }
 
+// ---------- онлайн-чат (общий чат VexBeat) ----------
+const chatPresence = new Map();
+const chatLastSend = new Map();
+function chatOnlineCount(clientId) {
+  const now = Date.now();
+  if (clientId) chatPresence.set(String(clientId).slice(0, 80), now);
+  for (const [k, t] of chatPresence) if (now - t > 25000) chatPresence.delete(k);
+  return chatPresence.size;
+}
+function chatCleanText(raw) {
+  return String(raw || '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '').replace(/\r/g, '').trim().slice(0, 500);
+}
+
 async function handleMobileApi(req, res, u) {
   const json = (code, obj) => {
     res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
@@ -1899,6 +1912,7 @@ async function handleMobileApi(req, res, u) {
         hasCloud: Boolean(cloud),
         google: googleEnabled(),
         googleAndroid: googleHasAndroid(),
+        chat: true,
       });
     }
     if (req.method === 'GET' && p === '/m/api/home') {
@@ -1939,6 +1953,44 @@ async function handleMobileApi(req, res, u) {
           duration: Number(u.searchParams.get('duration')) || 0,
         })
       );
+    }
+    if (req.method === 'GET' && p === '/m/api/chat/messages') {
+      if (!cloud) return json(200, { ok: false, error: 'Облачный чат сейчас недоступен.' });
+      const after = Number(u.searchParams.get('after') || 0) || 0;
+      const limit = Number(u.searchParams.get('limit') || 80) || 80;
+      const messages = await cloud.chatListMessages({ afterId: after, limit });
+      return json(200, { ok: true, messages, online: chatOnlineCount(u.searchParams.get('clientId') || ''), serverTime: Date.now() });
+    }
+    if (req.method === 'POST' && p === '/m/api/chat/send') {
+      if (!cloud) return json(200, { ok: false, error: 'Облачный чат сейчас недоступен.' });
+      let body = {};
+      try { body = await readJsonBody(req); } catch { body = {}; }
+      const text = chatCleanText(body && body.text);
+      if (!text) return json(200, { ok: false, error: 'Пустое сообщение.' });
+      const clientId = String((body && body.clientId) || '').slice(0, 80);
+      const throttleKey = clientId || clientIpOf(req);
+      const now = Date.now();
+      const lastAt = chatLastSend.get(throttleKey) || 0;
+      if (now - lastAt < 700) return json(200, { ok: false, error: 'Слишком часто — подожди секунду.' });
+      let userId = String((body && body.userId) || '').slice(0, 80);
+      let name = String((body && body.name) || '').trim().slice(0, 40) || 'Гость';
+      let avatar = String((body && body.avatar) || '').trim().slice(0, 500);
+      if (userId) {
+        try {
+          const cu = await cloud.getUser(userId);
+          if (cu) {
+            if (cu.banned) return json(200, { ok: false, error: 'Аккаунт заблокирован администратором.' });
+            userId = cu.id;
+            name = cu.name || name;
+            if (cu.avatar) avatar = cu.avatar;
+          }
+        } catch {}
+      }
+      const message = await cloud.chatAddMessage({ userId, name, avatar, text });
+      if (!message) return json(200, { ok: false, error: 'Не удалось отправить сообщение.' });
+      chatLastSend.set(throttleKey, now);
+      for (const [k, t] of chatLastSend) if (now - t > 10 * 60 * 1000) chatLastSend.delete(k);
+      return json(200, { ok: true, message, online: chatOnlineCount(clientId) });
     }
     if (req.method === 'POST' && p === '/m/api/auth/register') {
       if (!cloud) return json(200, { ok: false, error: 'Облачные аккаунты сейчас недоступны.' });
